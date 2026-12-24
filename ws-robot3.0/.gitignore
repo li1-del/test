@@ -1,0 +1,26 @@
+# ROS 1 Catkin build artifacts
+build/
+devel/
+install/
+logs/
+.catkin_workspace
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Experiment logs & temporary data
+data/
+*.bag
+*.csv
+*.log
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

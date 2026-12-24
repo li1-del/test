@@ -1,0 +1,79 @@
+# ==============================================================================
+# 宇树 Z1 机械臂、剪刀 RS485/TCP、扇形探索与角速度安全回退参数配置
+# ==============================================================================
+
+robot:
+  # 已按你的环境默认设为 z1_sdk (先运行 ./z1_ctrl，再通过 unitree_arm_interface 控制)
+  control_backend: "z1_sdk"
+
+  # 【请核对路径】在 Jetson 上运行 `find ~ -name "unitree_arm_interface*.so"` 查到的所在目录
+  z1_sdk_lib_path: "/home/unitree/z1_sdk/lib"
+  movej_speed: 0.5
+  movel_approach_speed: 0.08
+  # 直线推进安全细分步长 (米)：每走 1cm 检查一次角速度回退标志，确保遇到枝叶阻挡可中途立刻急停
+  approach_step_m: 0.01
+
+  # MoveIt 后端参数（若以后切换到 control_backend: "moveit" 时生效）
+  moveit_group_name: "manipulator"
+  moveit_vel_scale: 0.25
+  moveit_acc_scale: 0.25
+
+  base_frame: "link00"
+  flange_frame: "link06"
+  joint_states_topic: "/joint_states"
+
+  # 剪刀 TCP 相对末端法兰 (link06) 的偏置 [x, y, z] (单位: 米)
+  # 你提供法兰到刀口约 20cm，默认沿末端 +Z 轴伸出；若实际安装沿 +X 轴，改为 [0.20, 0.0, 0.0]
+  tcp_offset_m: [0.0, 0.0, 0.20]
+
+  # 果梗相对辣椒顶部点的向上偏移量 (单位: 米) — 后续按实测辣椒品种调整
+  stem_offset_z_m: 0.04
+
+  # 剪切前预备退后距离 (单位: 米)，防止侧向摆动扫碰枝条
+  pre_cut_backoff_m: 0.06
+
+  # 安全初始位姿 [x, y, z, roll, pitch, yaw] (单位: 米 / 弧度)
+  home_pose: [0.30, 0.0, 0.35, 0.0, 0.0, 0.0]
+
+  # 最大允许二次剪切重试次数
+  max_cut_attempts: 2
+
+scissor:
+  # 与你原 gripper.py 保持完全一致的 USB-RS485 Modbus RTU 参数
+  port: "/dev/ttyUSB1"
+  slave_id: 1
+  baudrate: 9600
+  speed_rpm: 140
+  grip_distance_mm: 9.0
+  release_distance_mm: 13.0
+  wait_timeout_s: 4.0
+  # 启动节点时自动张开剪刀（沿用你原代码逻辑）
+  startup_release: true
+  # 剪切(cut)完成后自动张开复位，防止夹着枝条退不出来，且方便二次剪切
+  auto_release_after_cut: true
+
+fan_arc:
+  # 扇形圆弧采样点数量（建议 3~5 个，奇数可保证正中有一个点）
+  num_points: 5
+  # 扇形总张角 (度)，例如 60.0 表示左右各 30 度
+  angle_span_deg: 60.0
+  # 是否自动沿用当前末端到辣椒的距离作为圆弧半径
+  use_current_radius: true
+  # 当 use_current_radius 为 false 时使用的固定半径 (米)
+  default_radius_m: 0.30
+  # 最小/最大安全观测半径 (米)
+  min_radius_m: 0.18
+  max_radius_m: 0.45
+
+velocity_monitor:
+  # 推进阶段期望的最小关节角速度范数阈值 (rad/s) — 需通过遮挡实验标定
+  min_dq_norm_rad_s: 0.04
+  # 相对于推进初期基准速度的下降比例阈值 (例如 0.45 表示掉速超过 55% 即触发)
+  drop_ratio_threshold: 0.45
+  # 连续多少帧低于阈值才触发安全回退（防传感器瞬时抖动）
+  debounce_frames: 5
+  # 双重安全保险：任一关节估算力矩上限 (Nm)，超过立即中止保护机械臂
+  max_joint_torque_nm: 12.0
+  # 是否自动保存实验期间的关节角速度/力矩 CSV 数据（方便写论文画曲线）
+  record_csv: true
+  csv_output_dir: "/tmp/z1_velocity_logs"

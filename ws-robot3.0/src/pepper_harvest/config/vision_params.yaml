@@ -1,0 +1,30 @@
+# ==============================================================================
+# D435i 相机话题与近景红色像素粗定位参数配置
+# ==============================================================================
+
+vision:
+  rgb_topic: "/camera/color/image_raw"
+  depth_topic: "/camera/aligned_depth_to_color/image_raw"
+  camera_info_topic: "/camera/color/camera_info"
+
+  # 红色在 OpenCV HSV 空间分布在 0 附近和 180 附近两个区间
+  hsv_red_lower_1: [0, 100, 70]
+  hsv_red_upper_1: [10, 255, 255]
+  hsv_red_lower_2: [170, 100, 70]
+  hsv_red_upper_2: [180, 255, 255]
+
+  # 最小有效红色像素数（小于此值认为画面中未发现辣椒）
+  min_red_pixels: 80
+
+  # 【关键修改】近景深度过滤范围 (单位: 米)：先按深度掩码剔除远处红色背景，再找辣椒轮廓
+  # 现场机械臂离辣椒树很近，默认只保留 0.12m ~ 0.60m 内的红色目标，彻底屏蔽 0.8~1.2m 的远处红背景
+  min_depth_m: 0.12
+  max_depth_m: 0.60
+
+  # 时序一致性滤波参数：防止单帧深度跳变污染扇形圆心
+  temporal_window: 5
+  min_consistent_frames: 3
+  max_jump_m: 0.08
+
+  # 形态学去噪核大小
+  morph_kernel_size: 5

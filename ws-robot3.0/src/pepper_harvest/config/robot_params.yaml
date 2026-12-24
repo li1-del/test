@@ -1,0 +1,85 @@
+# ==============================================================================
+# 宇树 Z1 机械臂、剪刀 RS485/TCP、扇形探索与角速度安全回退参数配置
+# ==============================================================================
+
+robot:
+  # 宇树 Z1 控制后端（已按你的实验室环境设为 z1_sdk）
+  control_backend: "z1_sdk"
+  z1_sdk_lib_path: "/home/mina/mina/z1_sdk/lib"
+
+  # 【当前阶段开关】true = 只跑完扇形圆弧探索并停留在红色像素最多的视角（不执行剪切）
+  # 等扇形视角调节完全稳定后，改为 false 即可衔接后续 15cm 果梗剪切流程
+  scan_only_mode: true
+
+  # 若机械臂处于折叠 PASSIVE/起始奇异姿态，先调用 z1_sdk 的 labelRun("forward") 展开到安全观测姿态
+  unfold_before_scan: true
+  unfold_label: "forward"
+
+  # 运动速度与安全超时
+  movej_speed: 0.5          # 扇形视点之间使用 MoveJ 关节空间规划 (rad/s)，避免 MoveL 直线奇异卡死
+  movel_approach_speed: 0.08 # 后续靠近果梗短距离直线推进速度 (m/s)
+  approach_step_m: 0.01     # 直线推进微步长 (米)
+  move_timeout_s: 12.0      # 单次运动最大等待时间 (秒)，配合 setWait(False) 彻底杜绝无限卡死
+  max_joint_jump_rad: 1.8   # IK 预检允许的最大单关节跳变 (rad)，防止大幅翻转
+
+  # 辣椒基坐标系可达工作空间上限 (米)，超过则判定为远处误检不执行规划
+  max_pepper_reach_m: 0.65
+
+  # MoveIt 后端参数（若以后切换到 control_backend: "moveit" 时生效）
+  moveit_group_name: "manipulator"
+  moveit_vel_scale: 0.25
+  moveit_acc_scale: 0.25
+
+  base_frame: "link00"
+  flange_frame: "link06"
+  joint_states_topic: "/joint_states"
+
+  # 剪刀 TCP 相对末端法兰 (link06) 的偏置 [x, y, z] (单位: 米)
+  # 已按你最新要求改为 15cm，且根据你的手眼标定矩阵，Z1 法兰前向轴为 +X
+  tcp_offset_m: [0.15, 0.0, 0.0]
+
+  # 果梗相对辣椒顶部点的向上偏移量 (单位: 米) — 后续按实测辣椒品种调整
+  stem_offset_z_m: 0.04
+
+  # 剪切前预备退后距离 (单位: 米)
+  pre_cut_backoff_m: 0.06
+
+  # 安全初始位姿 [x, y, z, roll, pitch, yaw]
+  home_pose: [0.30, 0.0, 0.35, 0.0, 0.0, 0.0]
+  max_cut_attempts: 2
+
+scissor:
+  # 已按你实验室实测串口更新为 /dev/ttyUSB0
+  port: "/dev/ttyUSB0"
+  slave_id: 1
+  baudrate: 9600
+  speed_rpm: 140
+  grip_distance_mm: 9.0
+  release_distance_mm: 13.0
+  wait_timeout_s: 4.0
+  startup_release: true
+  auto_release_after_cut: true
+
+fan_arc:
+  # 扇形圆弧采样点数量（均匀分布）
+  num_points: 5
+  # 扇形总张角 (度)，例如 50.0 表示左右各 25 度
+  angle_span_deg: 50.0
+  # 是否自动沿用当前末端到辣椒的水平距离作为圆弧半径
+  use_current_radius: true
+  default_radius_m: 0.22
+  # 扇形观测半径与高度安全钳位 (米)，确保落在 Z1 良好 IK 可达区内
+  min_radius_m: 0.16
+  max_radius_m: 0.32
+  min_z_m: 0.18
+  max_z_m: 0.40
+  # 每个扇形点到位后等待画面稳定并统计红色像素的时间 (秒)
+  settle_time_s: 0.5
+
+velocity_monitor:
+  min_dq_norm_rad_s: 0.04
+  drop_ratio_threshold: 0.45
+  debounce_frames: 5
+  max_joint_torque_nm: 12.0
+  record_csv: true
+  csv_output_dir: "/tmp/z1_velocity_logs"

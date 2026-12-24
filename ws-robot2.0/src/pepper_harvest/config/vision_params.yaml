@@ -1,0 +1,24 @@
+# ==============================================================================
+# D435i 相机话题与红色像素粗定位参数配置
+# ==============================================================================
+
+vision:
+  rgb_topic: "/camera/color/image_raw"
+  depth_topic: "/camera/aligned_depth_to_color/image_raw"
+  camera_info_topic: "/camera/color/camera_info"
+
+  # 红色在 OpenCV HSV 空间分布在 0 附近和 180 附近两个区间
+  hsv_red_lower_1: [0, 100, 70]
+  hsv_red_upper_1: [10, 255, 255]
+  hsv_red_lower_2: [170, 100, 70]
+  hsv_red_upper_2: [180, 255, 255]
+
+  # 最小有效红色像素数（小于此值认为画面中未发现辣椒）
+  min_red_pixels: 80
+
+  # D435i 有效深度过滤范围 (单位: 米)
+  min_depth_m: 0.12
+  max_depth_m: 1.50
+
+  # 形态学去噪核大小
+  morph_kernel_size: 5

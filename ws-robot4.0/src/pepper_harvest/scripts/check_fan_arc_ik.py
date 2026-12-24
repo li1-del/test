@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+只读安全体检脚本：不移动真机！
+用于在真正让机械臂动起来之前，实时读取 Z1 当前关节角 + 手眼矩阵 + 辣椒 3D 坐标，
+运行与主控完全一致的【扇形 5 点生成 + 连续分支 IK + 20 点路径限位/奇异校验】，打印逐点体检表。
+
+用法（在已启动 z1_ctrl 与 debug_vision.launch 后）：
+  rosrun pepper_harvest check_fan_arc_ik.py
+  或手动指定基坐标系辣椒坐标做离线验算：
+  rosrun pepper_harvest check_fan_arc_ik.py --pepper-base 0.38 0.175 0.166
+"""
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+import yaml
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from fan_arc_planner import generate_fan_arc_viewpoints
+from z1_controller_adapter import quaternion_to_rotation_matrix
+
+
+def load_yaml(path: str):
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="宇树 Z1 扇形圆弧只读 IK/奇异/限位体检脚本（不移动真机）")
+    parser.add_argument(
+        "--pepper-base",
+        nargs=3,
+        type=float,
+        default=None,
+        help="可选：直接输入基坐标系辣椒 3D 坐标 (x y z，单位米)，不依赖相机话题",
+    )
+    args = parser.parse_args()
+
+    pkg_dir = os.path.dirname(SCRIPT_DIR)
+    robot_cfg = load_yaml(os.path.join(pkg_dir, "config", "robot_params.yaml"))
+    hand_eye_cfg = load_yaml(os.path.join(pkg_dir, "config", "hand_eye_calibration.yaml"))
+
+    sdk_lib_path = robot_cfg["robot"].get("z1_sdk_lib_path", "/home/mina/mina/z1_sdk/lib")
+    if sdk_lib_path not in sys.path:
+        sys.path.insert(0, sdk_lib_path)
+
+    try:
+        import unitree_arm_interface
+    except ImportError as exc:
+        print(f"[错误] 无法导入 unitree_arm_interface (路径: {sdk_lib_path}): {exc}")
+        sys.exit(1)
+
+    T_fc = np.asarray(hand_eye_cfg["hand_eye"]["T_flange_camera"], dtype=np.float64)
+    R_fc = T_fc[:3, :3]
+
+    arm = unitree_arm_interface.ArmInterface(hasGripper=False)
+    arm.loopOn()
+    time.sleep(0.3)
+
+    try:
+        state = arm.getCurrentState()
+        q_now = np.asarray(arm.lowstate.getQ(), dtype=np.float64).reshape(6)
+        model = arm._ctrlComp.armModel
+        T_bf = np.asarray(model.forwardKinematics(q_now, 6), dtype=np.float64)
+        ee_now = T_bf[:3, 3]
+
+        print("================ Z1 只读状态体检（机械臂不会移动）================")
+        print(f"当前 FSM 状态 : {state}")
+        print(f"当前关节角 q  : {np.round(q_now, 4)}")
+        print(f"当前法兰位置  : {np.round(ee_now, 4)} m")
+        if float(np.linalg.norm(q_now[:3])) < 0.15:
+            print("[提示] 当前处于折叠零位，正式运行时程序会自动执行 labelRun('forward') 抬臂。")
+
+        if args.pepper_base is not None:
+            pepper_base = np.asarray(args.pepper_base, dtype=np.float64)
+            print(f"使用手动输入辣椒基坐标: {np.round(pepper_base, 4)} m")
+        else:
+            import rospy
+            from geometry_msgs.msg import PointStamped
+
+            rospy.init_node("check_fan_arc_ik", anonymous=True)
+            print("正在等待 /pepper/red_target_camera 话题（最多 5 秒）...")
+            msg = rospy.wait_for_message("/pepper/red_target_camera", PointStamped, timeout=5.0)
+            pt_cam = np.array([msg.point.x, msg.point.y, msg.point.z, 1.0], dtype=np.float64)
+            pepper_base = (T_bf @ T_fc @ pt_cam)[:3]
+            print(f"相机系辣椒坐标: {np.round(pt_cam[:3], 4)} m -> 基坐标系: {np.round(pepper_base, 4)} m")
+
+        fan = robot_cfg["fan_arc"]
+        vps = generate_fan_arc_viewpoints(
+            pepper_center=pepper_base,
+            current_ee_pos=ee_now,
+            num_points=int(fan["num_points"]),
+            angle_span_deg=float(fan["angle_span_deg"]),
+            min_radius=float(fan["min_radius_m"]),
+            max_radius=float(fan["max_radius_m"]),
+            min_z=float(fan["min_z_m"]),
+            max_z=float(fan["max_z_m"]),
+            R_flange_cam=R_fc,
+        )
+
+        margin = float(robot_cfg["robot"].get("joint_limit_margin_rad", 0.05))
+        max_jump = float(robot_cfg["robot"].get("max_joint_jump_rad", 1.8))
+        samples = int(robot_cfg["robot"].get("path_check_samples", 20))
+        q_min = np.asarray(model.getJointQMin(), dtype=np.float64).reshape(6) + margin
+        q_max = np.asarray(model.getJointQMax(), dtype=np.float64).reshape(6) - margin
+
+        print("\n---------------- 扇形 5 点链式全路径体检表 ----------------")
+        q_chain = q_now.copy()
+        pass_cnt = 0
+        for idx, vp in enumerate(vps):
+            T = np.eye(4, dtype=np.float64)
+            T[:3, :3] = quaternion_to_rotation_matrix(vp["quaternion"])
+            T[:3, 3] = vp["position"]
+
+            branch = "连续分支"
+            ok, q_sol = model.inverseKinematics(T, q_chain, False)
+            if not ok:
+                branch = "全空间兜底"
+                ok, q_sol = model.inverseKinematics(T, q_chain, True)
+
+            if not ok:
+                status = "FAIL: IK无解"
+            else:
+                q_sol = np.asarray(q_sol, dtype=np.float64).reshape(6)
+                dq = float(np.max(np.abs(q_sol - q_chain)))
+                if dq > max_jump:
+                    status = f"FAIL: 关节跳变过大 ({dq:.2f}rad)"
+                else:
+                    bad = None
+                    for i in range(1, samples + 1):
+                        a = i / float(samples)
+                        q_mid = (1.0 - a) * q_chain + a * q_sol
+                        if np.any(q_mid < q_min) or np.any(q_mid > q_max):
+                            bad_j = int(np.argmax((q_mid < q_min) | (q_mid > q_max))) + 1
+                            bad = f"路径 {i}/{samples} 触碰 J{bad_j} 限位"
+                            break
+                        if bool(model.checkInSingularity(q_mid)):
+                            bad = f"路径 {i}/{samples} 进入奇异区"
+                            break
+                    if bad:
+                        status = f"FAIL: {bad}"
+                    else:
+                        status = f"PASS ({branch}, dq={dq:.2f}rad)"
+                        q_chain = q_sol
+                        pass_cnt += 1
+
+            print(
+                f"  点 {idx+1} (角 {vp['angle_deg']:+5.1f}°) | pos={np.round(vp['position'], 3)} | {status}"
+            )
+        print(f"\n体检结论: {pass_cnt}/{len(vps)} 个扇形点全路径通过校验。")
+    finally:
+        arm.loopOff()
+
+
+if __name__ == "__main__":
+    main()
