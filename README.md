@@ -1,86 +1,241 @@
-# ws-robot — Unitree Z1 辣椒主动视角调节与采摘系统 (ROS 1 Noetic MVP)
+# ws-robot 保姆级上机操作手册（Jetson AGX Orin + ROS 1 Noetic + 宇树 Z1）
 
-基于 **NVIDIA Jetson AGX Orin 32GB + Ubuntu 20.04 + ROS 1 Noetic + 宇树 Z1 机械臂 + Intel RealSense D435i (Eye-in-Hand) + DRV8825 RS485 末端剪刀** 搭建的辣椒遮挡视角调节与剪切采摘最小系统（Phase 0/1）。
+这份手册专门按你的实际硬件环境编写：
+- **小电脑**：NVIDIA Jetson AGX Orin 32GB（Ubuntu 20.04 + ROS 1 Noetic）
+- **机械臂**：宇树 Z1（使用 `./z1_ctrl` + `z1_sdk` 控制）
+- **相机**：Intel RealSense D435i（眼在手上）
+- **剪刀**：DRV8825 丝杆剪刀（USB-RS485，默认 `/dev/ttyUSB1`）
 
-## 1. 仓库目录结构
+> 下面按顺序一步一步做就行，**先干跑测试（不动真机），再逐个单测硬件，最后再全系统联调**，保证绝对安全。
 
-```text
-ws-robot/
-├── README.md
-├── docs/
-│   └── architecture.md                # 四阶段算法与关节角速度安全保护设计说明
-└── src/
-    ├── unitree_ros/                   # (可选) 放置你本地的 unitree_ros 源码
-    └── pepper_harvest/                # 核心 ROS 1 Noetic 功能包
-        ├── CMakeLists.txt
-        ├── package.xml
-        ├── config/
-        │   ├── hand_eye_calibration.yaml  # 【待填】你的手眼标定 4x4 矩阵
-        │   ├── robot_params.yaml          # 剪刀 RS485/TCP(20cm)、扇形参数、角速度阈值
-        │   └── vision_params.yaml         # D435i 话题、红色 HSV 阈值、深度滤波参数
-        ├── launch/
-        │   ├── bringup_minimal.launch     # 最小系统一键启动（支持 mock_mode 干跑测试）
-        │   └── debug_vision.launch        # 仅启动红色像素检测与 3D 定位调试
-        ├── scripts/
-        │   ├── red_detector_node.py       # D435i 红色像素分割 + 深度中值 3D 定位
-        │   ├── fan_arc_planner.py         # 以辣椒一角为中心的扇形圆弧视角生成器 & TCP 偏置解算
-        │   ├── z1_velocity_monitor.py     # Z1 关节角速度下降监测 + CSV 实验数据记录 + 安全回退
-        │   ├── scissor_driver_node.py     # 已集成你的 DRV8825 USB-RS485 Modbus 剪刀驱动 + 防撞限位保护
-        │   └── harvest_fsm_node.py        # 采摘主控状态机（粗定位 -> 精定位钩子 -> 剪切 -> 回位）
-        └── srv/
-            └── TriggerCut.srv             # 剪刀动作服务定义 (open / cut / close)
-```
+---
 
-## 2. 快速部署与编译 (Jetson AGX Orin / Ubuntu 20.04)
+## 第 0 步：把代码解压到 Jetson 上
+
+把压缩包 `ws-robot-mvp.zip` 传到 Jetson 的主目录（比如 `~/`，也就是 `/home/你的用户名/`），打开终端执行：
 
 ```bash
-# 1. 进入工作空间并赋予脚本可执行权限
+cd ~
+unzip ws-robot-mvp.zip
+cd ~/ws-robot
+```
+
+解压完成后，你会在 `~/ws-robot` 里看到 `README.md`、`docs/`、`src/pepper_harvest/` 等文件夹。
+
+---
+
+## 第 1 步：找到宇树 `z1_sdk` 的驱动文件路径并填进配置
+
+### 为什么要做这一步？（大白话解释）
+Python 脚本本身不认识宇树 Z1，必须调用宇树编译好的一个“驱动插件文件”（名字类似 `unitree_arm_interface.cpython-38-aarch64-linux-gnu.so`）。  
+我们只需要查一下这个文件在你的 Jetson 里藏在哪个文件夹，然后把那个文件夹路径写进配置文件，代码就能直接控机械臂了。
+
+### 具体操作
+1. 在 Jetson 终端里复制运行下面这行命令：
+   ```bash
+   find ~ -name "unitree_arm_interface*.so"
+   ```
+2. 终端会打印出一行路径，**举个例子**，假设它打印的是：
+   ```text
+   /home/nvidia/z1_sdk/lib/unitree_arm_interface.cpython-38-aarch64-linux-gnu.so
+   ```
+   那么它所在的文件夹就是去掉最后文件名后的前半截：
+   ```text
+   /home/nvidia/z1_sdk/lib
+   ```
+   *(如果上面命令没找到，就换成全域查找：`find / -name "unitree_arm_interface*.so" 2>/dev/null`)*
+
+3. 打开配置文件：
+   ```bash
+   gedit ~/ws-robot/src/pepper_harvest/config/robot_params.yaml
+   ```
+   *(没有图形界面就用 `nano ~/ws-robot/src/pepper_harvest/config/robot_params.yaml`)*
+
+4. 找到下面这一行，把引号里的路径改成你刚才查到的文件夹路径，然后保存关闭：
+   ```yaml
+   control_backend: "z1_sdk"
+   z1_sdk_lib_path: "/home/nvidia/z1_sdk/lib"   # <-- 改成你查到的真实目录
+   ```
+
+---
+
+## 第 2 步：填入你的手眼标定 4×4 矩阵
+
+1. 打开手眼标定配置文件：
+   ```bash
+   gedit ~/ws-robot/src/pepper_harvest/config/hand_eye_calibration.yaml
+   ```
+2. 把你手头的 4×4 齐次变换矩阵（从末端法兰 `link06` 到相机 `camera_color_optical_frame`，平移单位是**米**）填进 `T_flange_camera`，并把 `calibrated` 改成 `true`：
+   ```yaml
+   hand_eye:
+     parent_frame: "link06"
+     child_frame: "camera_color_optical_frame"
+     calibrated: true   # <-- 填完后这里改成 true
+
+     T_flange_camera:
+       - [r11, r12, r13, tx]
+       - [r21, r22, r23, ty]
+       - [r31, r32, r33, tz]
+       - [0.0, 0.0, 0.0, 1.0]
+   ```
+   *(如果今天只想先干跑测试代码能不能启动，这一步可以先跳过，后面上真机再填。)*
+
+---
+
+## 第 3 步：核对剪刀串口号与 20cm 长度
+
+1. 把剪刀的 USB-RS485 线插到 Jetson 上，在终端确认串口号：
+   ```bash
+   ls /dev/ttyUSB*
+   ```
+   - 如果显示 `/dev/ttyUSB1`，说明和默认配置一致，不用改；
+   - 如果显示的是 `/dev/ttyUSB0`，请打开 `config/robot_params.yaml`，把 `scissor:` 下的 `port: "/dev/ttyUSB1"` 改成 `port: "/dev/ttyUSB0"`。
+
+2. 给串口赋权限（每次重新插拔或重启 Jetson 后需要敲一次）：
+   ```bash
+   sudo chmod 666 /dev/ttyUSB1
+   ```
+   *(串口是 `ttyUSB0` 就改成 `/dev/ttyUSB0`)*
+
+3. 确认剪刀长度：在 `config/robot_params.yaml` 里，默认已经按你说的 20cm 设为：
+   ```yaml
+   tcp_offset_m: [0.0, 0.0, 0.20]
+   ```
+   *(默认假设剪刀沿机械臂末端法兰 `+Z` 轴伸出；如果实际是沿 `+X` 轴安装，后面改成 `[0.20, 0.0, 0.0]`。)*
+
+---
+
+## 第 4 步：赋予脚本权限并编译 ROS 工作空间
+
+在终端里依次复制执行（只需做一次，以后改 `.py` 脚本不用重新编译）：
+
+```bash
 cd ~/ws-robot
 chmod +x src/pepper_harvest/scripts/*.py
-
-# 2. 确保串口权限（USB-RS485 剪刀）
-sudo chmod 666 /dev/ttyUSB1
-
-# 3. 编译工作空间
 source /opt/ros/noetic/setup.bash
 catkin_make
 source devel/setup.bash
 ```
 
-## 3. 上机前必改的 2 处配置
+**怎么算成功？**  
+最后看到 `[100%] Built target ...` 且没有红色 `Error` 报错就成功了。
 
-1. **填入你的手眼标定矩阵**  
-   打开 `src/pepper_harvest/config/hand_eye_calibration.yaml`，将你的 4×4 齐次变换矩阵填入 `T_flange_camera` 并将 `calibrated` 改为 `true`。
-2. **核对剪刀 TCP 轴向与串口号**  
-   打开 `src/pepper_harvest/config/robot_params.yaml`：
-   - 剪刀 TCP 默认按 `20 cm` 设为 `tcp_offset_m: [0.0, 0.0, 0.20]`（若沿 `+X` 轴伸出请改为 `[0.20, 0.0, 0.0]`）。
-   - 剪刀 RS485 参数已按你的 `gripper.py` 预填为 `/dev/ttyUSB1`、`9600`、`slave_id=1`、速度 `140 rpm`、闭合 `9.0 mm`、张开 `13.0 mm`。
+> **小提醒**：以后每新开一个终端跑本项目命令前，都要先执行一句：
+> ```bash
+> source ~/ws-robot/devel/setup.bash
+> ```
 
-## 4. Phase 0 分步调试指南
+---
 
-### 步骤 A：单测扇形圆弧几何算法（无需硬件）
+## 第 5 步：先“干跑”测试（不连真机、绝对安全）
+
+这一步机械臂和剪刀都**不会真的动**，只用来验证我们的代码、扇形圆弧计算和状态机流程有没有语法或配置错误。
+
+1. **测试扇形圆弧和 20cm TCP 几何计算**：
+   ```bash
+   python3 ~/ws-robot/src/pepper_harvest/scripts/fan_arc_planner.py
+   ```
+   看到终端打印出 5 个扇形点和 `法兰到果梗距离: 0.200 m`，说明几何算法完全正常。
+
+2. **启动模拟主流程**（终端 1）：
+   ```bash
+   source ~/ws-robot/devel/setup.bash
+   roslaunch pepper_harvest bringup_minimal.launch mock_mode:=true
+   ```
+   看到 `主控状态机已就绪，发布 /harvest/start=True 开始流程` 即启动成功。
+
+3. **触发一次模拟采摘**（新开终端 2）：
+   ```bash
+   source ~/ws-robot/devel/setup.bash
+   rostopic pub -1 /harvest/start std_msgs/Bool "data: true"
+   ```
+   切回终端 1，你应该能看到完整的流程日志：`扇形探索 1/5 ~ 5/5 -> 选出最佳视角 -> 张开剪刀 -> 直线推进 -> 模拟剪切 -> 回原位`。
+
+确认无误后，在终端 1 按 `Ctrl + C` 关闭模拟程序。
+
+---
+
+## 第 6 步：逐个硬件单测（强烈建议一个个测完再联调）
+
+### 6.1 单独测试 D435i 相机红色像素检测
+- **终端 1**（启动 D435i，必须开深度对齐 `align_depth:=true`）：
+  ```bash
+  roslaunch realsense2_camera rs_camera.launch align_depth:=true
+  ```
+- **终端 2**（启动红色像素检测节点）：
+  ```bash
+  source ~/ws-robot/devel/setup.bash
+  roslaunch pepper_harvest debug_vision.launch
+  ```
+- **终端 3**（查看可视化画面）：
+  ```bash
+  rqt_image_view /pepper/debug_image
+  ```
+  把红辣椒放到相机前，画面上应出现绿色轮廓、`Red Pixels` 计数和 `3D: (x, y, z)m` 坐标。
+
+### 6.2 单独测试实体剪刀开合
+确保已经执行过 `sudo chmod 666 /dev/ttyUSB1`：
+- **终端 1**：
+  ```bash
+  source ~/ws-robot/devel/setup.bash
+  rosrun pepper_harvest scissor_driver_node.py _mock_mode:=false
+  ```
+  启动时剪刀会自动张开一次（沿用你原 `gripper.py` 的开机张开逻辑）。
+- **终端 2**（测试剪切一次，含自动张开复位）：
+  ```bash
+  source ~/ws-robot/devel/setup.bash
+  rosservice call /scissor/trigger_cut "command: 'cut'"
+  ```
+  *(如果报错 `No module named 'serial'`，执行 `pip3 install pyserial` 即可。)*
+
+### 6.3 单独确认宇树 Z1 控制器正常
+按你平时跑通 Z1 的方式，在终端启动宇树底层控制器（确保急停开关在手边）：
 ```bash
-python3 src/pepper_harvest/scripts/fan_arc_planner.py
+# 进入你的 z1_controller/build 目录运行：
+./z1_ctrl
 ```
 
-### 步骤 B：单测实机剪刀驱动（兼容你原有话题 + 新服务）
-```bash
-roslaunch pepper_harvest bringup_minimal.launch mock_mode:=false
-# 方式 1：用新服务执行一次完整剪切（闭合 + 自动张开复位）
-rosservice call /scissor/trigger_cut "command: 'cut'"
-# 方式 2：继续兼容你原有的话题触发
-rostopic pub -1 /grip0 std_msgs/Bool "data: true"
-rostopic pub -1 /release0 std_msgs/Bool "data: true"
-```
+---
 
-### 步骤 C：单测 D435i 红色像素检测与 3D 定位
-```bash
-roslaunch realsense2_camera rs_camera.launch align_depth:=true
-roslaunch pepper_harvest debug_vision.launch
-```
+## 第 7 步：全系统真机联调（务必低速、手放急停旁）
 
-## 5. 后续迭代路线
-- [x] **Phase 0**：ROS 1 仓库骨架、手眼标定/TCP 配置、红色像素检测、扇形圆弧生成、角速度监测与 CSV 采集、**已集成你的 RS485 剪刀驱动**、主控状态机。
-- [ ] **Phase 1**：接入你已跑通的 Z1 实机控制接口 (`Z1MotionAdapter`)，填入你的手眼标定矩阵，完成扇形扫描 + 实机剪切闭环。
-- [ ] **Phase 2**：接入 YOLO 辣椒识别 + 实测不同枝叶遮挡下的关节角速度曲线，标定安全回退阈值。
-- [ ] **Phase 3**：在 `FINE_RL_HOOK` 中接入局部强化学习视角微调策略，完成论文对比实验。
+确认第 1~6 步都通过后，按顺序开 **4 个终端**：
+
+- **终端 1（宇树 Z1 底层控制器）**：
+  ```bash
+  # 在你的 z1_controller/build 目录下运行
+  ./z1_ctrl
+  ```
+- **终端 2（D435i 相机）**：
+  ```bash
+  roslaunch realsense2_camera rs_camera.launch align_depth:=true
+  ```
+- **终端 3（本项目的真机主控系统）**：
+  ```bash
+  source ~/ws-robot/devel/setup.bash
+  roslaunch pepper_harvest bringup_minimal.launch mock_mode:=false
+  ```
+- **终端 4（把红辣椒放在相机视野里，发指令开始一次完整采摘）**：
+  ```bash
+  source ~/ws-robot/devel/setup.bash
+  rostopic pub -1 /harvest/start std_msgs/Bool "data: true"
+  ```
+
+### 实验数据保存在哪？（写论文画角速度曲线用）
+每次运行期间，`z1_velocity_monitor.py` 会自动把机械臂的关节角速度 `dq`、范数 `||dq||` 和力矩 `effort` 保存为 CSV 文件，存放在 Jetson 的：
+```text
+/tmp/z1_velocity_logs/
+```
+你可以直接拿里面的 `.csv` 文件去画不同枝叶遮挡下的角速度下降曲线。
+
+---
+
+## 常见问题速查
+
+| 报错现象 | 原因与解决办法 |
+| :--- | :--- |
+| `无法导入 unitree_arm_interface` | 第 1 步的 `z1_sdk_lib_path` 没填对，重新用 `find ~ -name "unitree_arm_interface*.so"` 核对目录 |
+| `Permission denied: '/dev/ttyUSB1'` | 串口没权限，运行 `sudo chmod 666 /dev/ttyUSB1` |
+| `No module named 'serial'` | 缺串口库，运行 `pip3 install pyserial` |
+| `Resource not found: pepper_harvest` | 新终端忘了加载环境，先运行 `source ~/ws-robot/devel/setup.bash` |
+| 机械臂靠近辣椒时中途突然退回原位 | 触发了角速度安全保护（或力矩保护），先查看终端黄色警告日志；若误触发，可在 `config/robot_params.yaml` 里把 `min_dq_norm_rad_s` 调小或把 `debounce_frames` 调大 |
