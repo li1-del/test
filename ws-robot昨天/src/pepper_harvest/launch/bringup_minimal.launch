@@ -1,0 +1,25 @@
+<launch>
+  <!-- 默认先开启 mock_mode 干跑测试；连真机后改为 false -->
+  <arg name="mock_mode" default="true"/>
+
+  <!-- 加载参数 -->
+  <rosparam file="$(find pepper_harvest)/config/hand_eye_calibration.yaml" command="load"/>
+  <rosparam file="$(find pepper_harvest)/config/robot_params.yaml" command="load"/>
+  <rosparam file="$(find pepper_harvest)/config/vision_params.yaml" command="load"/>
+
+  <!-- 1. D435i 红色像素粗定位节点 -->
+  <node pkg="pepper_harvest" type="red_detector_node.py" name="red_detector_node" output="screen"/>
+
+  <!-- 2. 宇树 Z1 关节角速度下降监测 & 安全回退节点 -->
+  <node pkg="pepper_harvest" type="z1_velocity_monitor.py" name="z1_velocity_monitor" output="screen"/>
+
+  <!-- 3. 剪刀执行器驱动节点 -->
+  <node pkg="pepper_harvest" type="scissor_driver_node.py" name="scissor_driver_node" output="screen">
+    <param name="mock_mode" value="$(arg mock_mode)"/>
+  </node>
+
+  <!-- 4. 采摘主控状态机节点 -->
+  <node pkg="pepper_harvest" type="harvest_fsm_node.py" name="harvest_fsm_node" output="screen">
+    <param name="mock_mode" value="$(arg mock_mode)"/>
+  </node>
+</launch>

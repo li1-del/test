@@ -1,0 +1,5 @@
+<launch>
+  <rosparam file="$(find pepper_harvest)/config/vision_params.yaml" command="load"/>
+
+  <node pkg="pepper_harvest" type="red_detector_node.py" name="red_detector_node" output="screen"/>
+</launch>

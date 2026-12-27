@@ -1,0 +1,5 @@
+# 剪刀动作指令: "open" | "cut" | "close"
+string command
+---
+bool success
+string message
