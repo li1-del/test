@@ -1,0 +1,31 @@
+# Z1 ROS source registry
+
+sources:
+  - level: A
+    repository: https://github.com/unitreerobotics/z1_ros
+    branch: noetic
+    paths:
+      - doc/setup.md
+      - doc/usage.md
+      - doc/controller.md
+    status: official-source-of-truth
+    use: ROS1 Noetic setup, launch and controller evidence
+  - level: A
+    repository: https://github.com/unitreerobotics/unitree_ros
+    branch: master
+    paths:
+      - robots/z1_description/xacro/
+    status: official-model-reference
+    use: Z1 xacro, joints, links, limits and Gazebo model evidence
+  - level: C
+    repository: https://github.com/GPioldi/rimlab-agritech-manip
+    status: architecture-reference-only
+    use: ROS1 agricultural manipulation, RGB-D, state machine and logging patterns
+  - level: C
+    repository: https://github.com/OSUrobotics/apple-harvest
+    status: architecture-reference-only
+    use: agricultural perception and simulation organization
+  - level: D
+    repository: https://github.com/MOBILAB-UDESC/unitree_z1
+    status: do-not-port-interfaces
+    use: ROS2 Z1 simulation organization only
