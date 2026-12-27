@@ -1,0 +1,82 @@
+# ==============================================================================
+# D435i 相机话题与近景红色像素粗定位参数配置 (v4: 暗光Lab+CLAHE多特征融合 + 遮挡碎片同株聚类 + 抗跳变滤波)
+# ==============================================================================
+
+vision:
+  rgb_topic: "/camera/color/image_raw"
+  depth_topic: "/camera/aligned_depth_to_color/image_raw"
+  camera_info_topic: "/camera/color/camera_info"
+
+  # 1. 强特征核心种子 HSV 区间（高置信度鲜红，杜绝木桌/土壤/阴影误报）
+  hsv_red_lower_1: [0, 90, 55]
+  hsv_red_upper_1: [9, 255, 255]
+  hsv_red_lower_2: [168, 90, 55]
+  hsv_red_upper_2: [180, 255, 255]
+
+  # 2. 暗光/阴影补全 HSV 宽松区间（在 CLAHE 局部提亮后的图像上提取暗部辣椒边缘）
+  hsv_relaxed_lower_1: [0, 48, 25]
+  hsv_relaxed_upper_1: [10, 255, 255]
+  hsv_relaxed_lower_2: [166, 48, 25]
+  hsv_relaxed_upper_2: [180, 255, 255]
+
+  # 3. CIE Lab 亮度无关红绿通道 (a*) + 暗光 CLAHE 自适应增强
+  # 原理: 绿叶 a* < 120，中性灰/黑阴影 a* ≈ 128，红辣椒即使在暗处也有明显正偏 (a* >= 140)
+  enable_clahe: true
+  clahe_clip_limit: 2.2
+  clahe_tile_grid: 8
+  lab_a_core_min: 148          # 强红种子 a* 下限（暗光下也能独立触发）
+  lab_a_relaxed_min: 138       # 暗部边缘区域生长 a* 下限
+  lab_l_min: 18                # 过滤极黑纯噪点 (L* < 18)
+
+  # 4. 红色优势防误报门控 (差值 + 比例双重拦截深棕木桌/土壤/灰黑阴影误判)
+  red_rg_diff_min: 18
+  red_rb_diff_min: 12
+  red_rg_ratio_min: 1.55
+  red_rb_ratio_min: 1.45
+
+  # 5. 形态学核大小：开运算用 3x3 椭圆保住枝叶缝隙细红条，闭运算用 5x5 桥接细枝高光断口
+  morph_open_kernel_size: 3
+  morph_kernel_size: 5
+
+  # 最小有效红色像素数与单块碎片最小面积（降低碎片门槛以保留遮挡小红块）
+  min_red_pixels: 60
+  min_contour_area: 25
+
+  # 6. 枝叶遮挡碎片同株聚类（将同一颗被树叶拦腰截断的辣椒碎片合并为整体目标）
+  # 以 640x480 为基准像素间隙（1280x720 下程序自动按 2x 比例缩放）
+  occlusion_merge_px: 45.0
+  occlusion_merge_depth_m: 0.05  # 碎片与主块深度差 <= 5cm 才合并，防止把两颗前后不同辣椒错并
+
+  # 近景深度过滤范围 (单位: 米)：先按深度掩码剔除远处红色背景，再找辣椒轮廓
+  min_depth_m: 0.12
+  max_depth_m: 0.75
+
+  # 轮廓目标锁定防切换滞回：若画面同时有两颗不同辣椒，新目标面积必须达到旧目标 1.5 倍才切换
+  track_switch_ratio: 1.5
+
+  # 深度取核心抗边缘飞点：对合并后的红斑向内腐蚀 2 像素，取 20%~60% 分位段中值
+  depth_erode_px: 2
+  depth_percentile_low: 20.0
+  depth_percentile_high: 60.0
+
+  # 时序抗跳变 + EMA 低通 + 死区滤波参数：彻底消除 3D(stable) 数值乱跳
+  temporal_window: 9
+  min_consistent_frames: 5
+  max_jump_m: 0.06
+  outlier_reset_frames: 5
+  ema_alpha: 0.25
+  deadband_m: 0.003
+
+  # 7. 光滑红辣椒表面白色高光反光空洞回填（防反光把一颗辣椒切成两段，严格限制在红斑凸包与同深度内）
+  enable_specular_fill: true
+  specular_v_min: 165
+  specular_s_max: 105
+  specular_depth_tol_m: 0.04
+
+  # 8. 果梗先验兴趣区 (Stem-ROI) 前景遮挡通透率监测（只读指标，为阶段 2 RL 奖励提供实测数据）
+  stem_roi_height_ratio: 0.35
+  stem_roi_fg_margin_m: 0.025
+
+  # 9. v5.0.2 黑匣子自动存帧配置（1.0s 刷新，确保最佳视角停稳后能立刻捕获新帧）
+  snapshot_dir: "/tmp/ws_robot_snapshots"
+  snapshot_interval_s: 1.0
