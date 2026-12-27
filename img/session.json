@@ -1,0 +1,48 @@
+{
+  "resolution": [
+    1280,
+    720
+  ],
+  "fps": 30,
+  "camera_matrix": [
+    [
+      909.5285034179688,
+      0,
+      641.5966186523438
+    ],
+    [
+      0,
+      907.77490234375,
+      360.959228515625
+    ],
+    [
+      0,
+      0,
+      1
+    ]
+  ],
+  "distortion": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "distortion_model": "distortion.inverse_brown_conrady",
+  "serial_number": "135122070318",
+  "pose_format": "roll,pitch,yaw,x,y,z; radians/metres; Rz@Ry@Rx",
+  "transform": "T_base_end = forwardKinematics(actual_q, 6)",
+  "timestamp_note": "Host feedback reads are not encoder acquisition timestamps. Camera and host clocks are not hardware synchronized.",
+  "options": {
+    "presets": "/home/mina/mina/UnitreeZ1_Calib-main/HandEye-Calibration/z1_controller/config/eyehandpose.csv",
+    "output": "handeye_img_pose/img",
+    "count": 30,
+    "timeout": 30,
+    "stable_window": 1,
+    "settle_delay": 1.0,
+    "joint_tolerance": 0.01,
+    "arrival_tolerance": 0.1,
+    "speed_source": "position",
+    "speed_tolerance": 0.05
+  }
+}
