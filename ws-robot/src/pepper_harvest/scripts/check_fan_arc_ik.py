@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-只读安全体检脚本 (v5.0)：绝不移动真机！
+只读安全体检脚本 (v6.0.0)：绝不移动真机！
 用于在真正让机械臂动起来之前，实时读取 Z1 当前关节角 + 手眼矩阵 + 辣椒 3D 坐标，
-运行与主控 v5.0 完全一致的【自动正视辣椒高度扇形 5 点 + 连续分支 IK + 20 点路径限位/奇异校验 + 19cm 剪刀尖净空】，打印逐点体检表。
+运行与主控 v6.0.0 完全一致的【直达 overview 预检 + ±30° 7 点扇形 + 连续分支 IK + 20 点路径限位/奇异校验 + 19cm 剪刀尖净空】，打印逐点体检表。
 
 用法（在已启动 z1_ctrl 与 debug_vision.launch 后）：
   rosrun pepper_harvest check_fan_arc_ik.py
   或手动指定基坐标系辣椒坐标做离线验算：
-  rosrun pepper_harvest check_fan_arc_ik.py --pepper-base 0.75 0.00 0.315
+  rosrun pepper_harvest check_fan_arc_ik.py --pepper-base 0.65 0.024 0.315
 """
 
 import argparse
@@ -19,7 +19,6 @@ import time
 import numpy as np
 import yaml
 
-# 强制将源码 scripts 目录置顶到 sys.path[0]，防止 rosrun 经由 devel/lib 中继桩误导入旧桩文件
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR in sys.path:
     sys.path.remove(SCRIPT_DIR)
@@ -75,14 +74,15 @@ def main():
         ee_now = T_bf[:3, 3]
         cam_now = (T_bf @ T_fc)[:3, 3]
 
-        print("================ Z1 只读状态体检 v5.0（机械臂不会移动）================")
+        trunk_cm = float(robot_cfg["robot"].get("recommended_trunk_dist_m", 0.85)) * 100.0
+        print("================ Z1 只读状态体检 v6.0.0（机械臂不会移动）================")
         print("坐标系 link00 : 原点=底座中心(顶板离地33.5cm), +X=机械臂正前方, +Y=左侧, +Z=竖直向上")
         print(f"当前 FSM 状态 : {state}")
         print(f"当前关节角 q  : {np.round(q_now, 4)}")
         print(f"当前法兰位置  : {np.round(ee_now, 4)} m (离地 {33.5 + ee_now[2]*100:.1f} cm)")
         print(f"当前相机位置  : {np.round(cam_now, 4)} m (离地 {33.5 + cam_now[2]*100:.1f} cm)")
         if float(np.linalg.norm(q_now[:3])) < 0.15:
-            print("[提示] 当前处于折叠零位，正式运行时程序会自动执行 forward -> overview 两步展开并止抖 2.5s。")
+            print("[提示] 当前处于折叠零位，v6.0.0 正式运行时将直接平滑抬升至 overview 位姿（不再前探 forward）并止抖 2.5s。")
 
         if args.pepper_base is not None:
             pepper_base = np.asarray(args.pepper_base, dtype=np.float64)
@@ -104,7 +104,7 @@ def main():
         max_reach = float(robot_cfg["robot"].get("max_pepper_reach_m", 1.05))
         pepper_r_xy = float(np.hypot(pepper_base[0], pepper_base[1]))
         if pepper_r_xy > max_reach:
-            print(f"[警告] 辣椒水平距离 r_xy={pepper_r_xy:.3f}m 超过上限 {max_reach:.2f}m，请将辣椒树干摆在底座正前方 +X=105cm 处！")
+            print(f"[警告] 辣椒水平距离 r_xy={pepper_r_xy:.3f}m 超过上限 {max_reach:.2f}m，请将辣椒树干摆在 RGB 光心正前方 +X={trunk_cm:.0f}cm 处！")
         tcp_offset = np.asarray(robot_cfg["robot"].get("tcp_offset_m", [0.19, 0.0, 0.0]), dtype=np.float64)
         fan = robot_cfg["fan_arc"]
         vps = generate_fan_arc_viewpoints(
@@ -125,10 +125,12 @@ def main():
         margin = float(robot_cfg["robot"].get("joint_limit_margin_rad", 0.05))
         max_jump = float(robot_cfg["robot"].get("max_joint_jump_rad", 1.8))
         samples = int(robot_cfg["robot"].get("path_check_samples", 20))
-        q_min = np.asarray(model.getJointQMin(), dtype=np.float64).reshape(6) + margin
-        q_max = np.asarray(model.getJointQMax(), dtype=np.float64).reshape(6) - margin
+        q_min_hw = np.asarray(model.getJointQMin(), dtype=np.float64).reshape(6)
+        q_max_hw = np.asarray(model.getJointQMax(), dtype=np.float64).reshape(6)
+        q_min_safe = q_min_hw + margin
+        q_max_safe = q_max_hw - margin
 
-        print("\n---------------- 扇形 5 点链式全路径体检表 (19cm 剪刀净空) ----------------")
+        print(f"\n---------------- 扇形 {len(vps)} 点 (±{float(fan['angle_span_deg'])/2:.0f}°) 链式全路径体检表 ----------------")
         q_chain = q_now.copy()
         pass_cnt = 0
         for idx, vp in enumerate(vps):
@@ -149,13 +151,18 @@ def main():
                 dq = float(np.max(np.abs(q_sol - q_chain)))
                 if dq > max_jump:
                     status = f"FAIL: 关节跳变过大 ({dq:.2f}rad)"
+                elif np.any(q_sol < q_min_safe) or np.any(q_sol > q_max_safe):
+                    bad_j = int(np.argmax((q_sol < q_min_safe) | (q_sol > q_max_safe))) + 1
+                    status = f"FAIL: 终点触碰 J{bad_j} 限位裕度"
                 else:
+                    q_min_path = np.maximum(q_min_hw, np.minimum(q_min_safe, q_chain - 0.005))
+                    q_max_path = np.minimum(q_max_hw, np.maximum(q_max_safe, q_chain + 0.005))
                     bad = None
                     for i in range(1, samples + 1):
                         a = i / float(samples)
                         q_mid = (1.0 - a) * q_chain + a * q_sol
-                        if np.any(q_mid < q_min) or np.any(q_mid > q_max):
-                            bad_j = int(np.argmax((q_mid < q_min) | (q_mid > q_max))) + 1
+                        if np.any(q_mid < q_min_path) or np.any(q_mid > q_max_path):
+                            bad_j = int(np.argmax((q_mid < q_min_path) | (q_mid > q_max_path))) + 1
                             bad = f"路径 {i}/{samples} 触碰 J{bad_j} 限位"
                             break
                         if bool(model.checkInSingularity(q_mid)):

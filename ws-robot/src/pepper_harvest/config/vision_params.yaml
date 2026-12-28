@@ -1,11 +1,17 @@
 # ==============================================================================
-# D435i 相机话题与近景红色像素粗定位参数配置 (v4: 暗光Lab+CLAHE多特征融合 + 遮挡碎片同株聚类 + 抗跳变滤波)
+# D435i 相机话题、单果 3D 锚点锁定与 View-to-Cut 走廊感知参数配置 (v6.0.0)
 # ==============================================================================
 
 vision:
   rgb_topic: "/camera/color/image_raw"
   depth_topic: "/camera/aligned_depth_to_color/image_raw"
   camera_info_topic: "/camera/color/camera_info"
+
+  # 检测器后端解耦："color" (默认 HSV+Lab+CLAHE) | "yolo" (接入自训练 YOLO .pt 模型)
+  detector_backend: "color"
+  yolo_model_path: ""
+  yolo_conf_threshold: 0.35
+  yolo_target_class_ids: [0]
 
   # 1. 强特征核心种子 HSV 区间（高置信度鲜红，杜绝木桌/土壤/阴影误报）
   hsv_red_lower_1: [0, 90, 55]
@@ -20,13 +26,12 @@ vision:
   hsv_relaxed_upper_2: [180, 255, 255]
 
   # 3. CIE Lab 亮度无关红绿通道 (a*) + 暗光 CLAHE 自适应增强
-  # 原理: 绿叶 a* < 120，中性灰/黑阴影 a* ≈ 128，红辣椒即使在暗处也有明显正偏 (a* >= 140)
   enable_clahe: true
   clahe_clip_limit: 2.2
   clahe_tile_grid: 8
-  lab_a_core_min: 148          # 强红种子 a* 下限（暗光下也能独立触发）
-  lab_a_relaxed_min: 138       # 暗部边缘区域生长 a* 下限
-  lab_l_min: 18                # 过滤极黑纯噪点 (L* < 18)
+  lab_a_core_min: 148
+  lab_a_relaxed_min: 138
+  lab_l_min: 18
 
   # 4. 红色优势防误报门控 (差值 + 比例双重拦截深棕木桌/土壤/灰黑阴影误判)
   red_rg_diff_min: 18
@@ -34,32 +39,38 @@ vision:
   red_rg_ratio_min: 1.55
   red_rb_ratio_min: 1.45
 
-  # 5. 形态学核大小：开运算用 3x3 椭圆保住枝叶缝隙细红条，闭运算用 5x5 桥接细枝高光断口
+  # 5. 形态学核大小
   morph_open_kernel_size: 3
   morph_kernel_size: 5
 
-  # 最小有效红色像素数与单块碎片最小面积（降低碎片门槛以保留遮挡小红块）
+  # 最小有效红色像素数与单块碎片最小面积
   min_red_pixels: 60
   min_contour_area: 25
 
-  # 6. 枝叶遮挡碎片同株聚类（将同一颗被树叶拦腰截断的辣椒碎片合并为整体目标）
-  # 以 640x480 为基准像素间隙（1280x720 下程序自动按 2x 比例缩放）
+  # 6. 枝叶遮挡碎片同株聚类（v6.0.0：禁止跨果链式合并 + 增加单果物理尺寸上限）
   occlusion_merge_px: 45.0
-  occlusion_merge_depth_m: 0.05  # 碎片与主块深度差 <= 5cm 才合并，防止把两颗前后不同辣椒错并
+  occlusion_merge_depth_m: 0.05
+  max_pepper_height_m: 0.16      # 单颗辣椒物理高度上限 (16 cm)，超出则禁止继续并入邻近果实
+  max_pepper_width_m: 0.09       # 单颗辣椒物理宽度上限 (9 cm)
 
-  # 近景深度过滤范围 (单位: 米)：先按深度掩码剔除远处红色背景，再找辣椒轮廓
+  # 近景深度过滤范围 (单位: 米)：v6.0.0 放宽至 0.90m 以覆盖 85cm 树干及后侧辣椒
   min_depth_m: 0.12
-  max_depth_m: 0.75
+  max_depth_m: 0.90
 
-  # 轮廓目标锁定防切换滞回：若画面同时有两颗不同辣椒，新目标面积必须达到旧目标 1.5 倍才切换
+  # 未启用 3D 锁定时，轮廓目标锁定防切换滞回
   track_switch_ratio: 1.5
+
+  # v6.0.0 3D 锚点重投影门控参数（扇形扫描中死锁同一颗辣椒，绝不跳到旁果）
+  enable_3d_target_lock: true
+  lock_reproj_gate_px: 85.0      # 640x480 基准重投影门控半径 (px)，高分辨率自动等比缩放
+  lock_depth_gate_m: 0.12        # 重投影候选与锁定目标的深度容差 (12 cm)
 
   # 深度取核心抗边缘飞点：对合并后的红斑向内腐蚀 2 像素，取 20%~60% 分位段中值
   depth_erode_px: 2
   depth_percentile_low: 20.0
   depth_percentile_high: 60.0
 
-  # 时序抗跳变 + EMA 低通 + 死区滤波参数：彻底消除 3D(stable) 数值乱跳
+  # 时序抗跳变 + EMA 低通 + 死区滤波参数
   temporal_window: 9
   min_consistent_frames: 5
   max_jump_m: 0.06
@@ -67,16 +78,17 @@ vision:
   ema_alpha: 0.25
   deadband_m: 0.003
 
-  # 7. 光滑红辣椒表面白色高光反光空洞回填（防反光把一颗辣椒切成两段，严格限制在红斑凸包与同深度内）
+  # 7. 光滑红辣椒表面白色高光反光空洞回填
   enable_specular_fill: true
   specular_v_min: 165
   specular_s_max: 105
   specular_depth_tol_m: 0.04
 
-  # 8. 果梗先验兴趣区 (Stem-ROI) 前景遮挡通透率监测（只读指标，为阶段 2 RL 奖励提供实测数据）
+  # 8. 果梗先验兴趣区 (Stem-ROI) 与 19cm 扫掠走廊 (PTC) 实时评估
   stem_roi_height_ratio: 0.35
   stem_roi_fg_margin_m: 0.025
+  corridor_eval_enabled: true
 
-  # 9. v5.0.2 黑匣子自动存帧配置（1.0s 刷新，确保最佳视角停稳后能立刻捕获新帧）
+  # 9. 黑匣子自动存帧配置
   snapshot_dir: "/tmp/ws_robot_snapshots"
   snapshot_interval_s: 1.0

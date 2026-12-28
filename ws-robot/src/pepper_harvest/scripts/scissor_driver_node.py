@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-剪刀执行器 ROS 1 驱动节点 (v4.4: 长连接串口防毛刺 + Modbus 工业级退避重试 + 换向缓冲 + 断线自愈)
+剪刀执行器 ROS 1 驱动节点 (v6.0.0: 启动不盲转 + 对称 13.0mm 零漂移行程 + 原子持久化状态文件 + 长连接防掉包)
 
-v4.4 针对实验室真机“张开->闭合成功，紧接着 64ms 后再张开必丢配置速度应答”根治方案：
-1. 【根除反复 close/open 串口导致的 RS485 总线毛刺】：
-   旧版 v4.3 每次 grip()/release() 结束都强制 ser.close()，在 cut 连续动作中导致 64ms 内关口又重开，
-   触发 CH340/FT232 DTR/RTS 电平抖动并污染驱动板 Modbus 接收状态机（同时解释了启动首帧 RX1=空）。
-   v4.4 改为【长连接常开串口】+ 上电开口稳定延时 0.25s，仅在节点退出或彻底超时自愈时才重开串口！
-2. 【工业级 Modbus RTU 退避重试 + 单次重开自愈】：
-   取消“单帧 RX=空 立刻熔断”的脆弱设计；每条 Modbus 指令默认最多重试 3 次（每次间隔 0.20s/0.40s 并清缓冲）；
-   若严格模式下 3 次均失败，再自动执行 1 次受控串口重开自愈 + 终极重试，全部失败才报红拦截。
-3. 【增加剪切->张开换向缓冲延时 (cut_reopen_delay_s=0.45s)】：
-   闭合剪切刚结束瞬间给步进电机退磁与驱动板供电/状态机留出稳定窗口，再下发张开指令。
-4. 【支持 _ack_mode:=auto|strict|silent 与可读 ASCII 前缀】：
-   支持实验室命令行一键指定应答模式；服务返回 message 带 OK:/ERR_ 前缀，解决 ROS 1 终端中文 \\uXXXX 转义难读问题。
+v6.0.0 核心升级：
+1. 【启动默认张开、不盲转电机】：
+   遵循实验室真机“每次开工前剪刀处于张开态”的物理事实，默认 startup_release=false，
+   启动节点只完成串口长连接握手与状态恢复，不无故空转电机。
+2. 【闭合与张开行程统一 13.0 mm，根除每刀 +4mm 累计漂移】：
+   实测 13.0 mm（约 7 圈丝杆）刚好对应完全闭合 <-> 完全张开。
+   v6.0.0 将 grip_distance_mm 与 release_distance_mm 统一为 13.0 mm，cut 时反向旋转相同圈数复位，零累计漂移。
+3. 【带时间戳的原子持久化状态文件 (~/.ws_robot_scissor_state.json)】：
+   首次运行无状态文件时默认初始化为 "open" 并落盘；每次闭合/张开后原子更新状态文件，
+   断电或重启节点后仍精准记住物理开合状态；新增 mark_open / mark_closed / status 指令，
+   手工调节丝杆后可 1 秒软件校准状态而不动电机。
+4. 【完整保留 v4.4/v5.0.3 工业级 RS485 长连接、退避重试、换向缓冲与断线自愈】。
 """
 
 import glob
+import json
 import os
 import struct
 import threading
@@ -47,7 +48,7 @@ class SimpleGripper:
         slave_id=1,
         baudrate=9600,
         speed_rpm=140,
-        grip_distance=9.0,
+        grip_distance=13.0,
         release_distance=13.0,
         wait_timeout=4.0,
         auto_detect_port=True,
@@ -112,7 +113,6 @@ class SimpleGripper:
             self.ser = ser
             self.port = dev
 
-            # 启动探测允许最多 2 次尝试，彻底消除刚开串口首帧毛刺导致的假降级
             ok_speed, tx1, rx1, att1 = self._write_register(0x0008, self.speed_rpm, retries=2)
             ok_mode, tx2, rx2, att2 = self._write_register(0x004B, 0, retries=2)
 
@@ -173,7 +173,7 @@ class SimpleGripper:
 
         perm_tip = ""
         if permission_denied_devs:
-            perm_tip = " 检测到权限不足，建议永久加入串口组: sudo usermod -aG dialout $USER (重启生效；临时验证可用 chmod 666 /dev/ttyUSB*)"
+            perm_tip = " 检测到权限不足，建议永久加入串口组: sudo usermod -aG dialout $USER (重启生效)"
         raise RuntimeError(
             f"ERR_SERIAL_OPEN: 无法打开任何剪刀串口 [{'；'.join(probe_logs)}]。{perm_tip}"
         )
@@ -198,7 +198,6 @@ class SimpleGripper:
             time.sleep(self.OPEN_SETTLE_S)
 
     def _reopen_port_once(self) -> bool:
-        """极端情况下的单次受控串口重开自愈"""
         if self.ser is None:
             return False
         rospy.logwarn(
@@ -251,7 +250,6 @@ class SimpleGripper:
         return True, tx_hex, rx_hex
 
     def _send(self, cmd: bytes, resp_len: int, retries=None, step_name: str = ""):
-        """发送 Modbus RTU 帧（带退避重试 + 严格模式单次重开自愈）"""
         frame = cmd + self._crc16(cmd)
         n_tries = self.max_retries if retries is None else max(1, int(retries))
         last_tx, last_rx = frame.hex(), "空"
@@ -275,7 +273,6 @@ class SimpleGripper:
                     )
                 time.sleep(backoff)
 
-        # 若为严格模式且处于动作阶段（step_name 非空），尝试 1 次受控重开串口自愈
         if self.ack_mode == "verified" and step_name:
             if self._reopen_port_once():
                 ok, tx_hex, rx_hex = self._send_once(frame, resp_len)
@@ -335,7 +332,6 @@ class SimpleGripper:
         return False
 
     def _ensure_basic_params(self) -> bool:
-        """动作前确认速度与相对位置模式（带自动重试，防中途断电丢参数）"""
         ok1 = self._check_step(
             self._write_register(0x0008, self.speed_rpm, step_name="配置速度"), "配置速度"
         )
@@ -344,9 +340,7 @@ class SimpleGripper:
         )
         return ok1 and ok2
 
-    # ---------- 公开接口（长连接，不再每次动作 close/open！） ----------
     def grip(self) -> bool:
-        """闭合剪切；返回 True 表示全部收到标准应答，False 表示兼容直发"""
         self._ensure_open()
         rospy.loginfo(
             "[SimpleGripper] 剪刀闭合剪切中 (%.1f mm, port=%s, mode=%s)...",
@@ -372,7 +366,6 @@ class SimpleGripper:
         return ack_ok
 
     def release(self) -> bool:
-        """张开剪刀；返回 True 表示全部收到标准应答，False 表示兼容直发"""
         self._ensure_open()
         rospy.loginfo(
             "[SimpleGripper] 剪刀张开中 (%.1f mm, port=%s, mode=%s)...",
@@ -405,12 +398,55 @@ class SimpleGripper:
                 pass
 
 
+class ScissorStateStore:
+    """原子持久化剪刀开合状态文件，断电重启仍保留物理状态。"""
+
+    def __init__(self, state_file: str, default_state: str = "open"):
+        self.path = os.path.expanduser(state_file)
+        self.default_state = "closed" if str(default_state).strip().lower() == "closed" else "open"
+        self.state = self.default_state
+        self.updated_at = ""
+        self.note = ""
+        self.load_or_init()
+
+    def load_or_init(self):
+        if os.path.isfile(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                st = str(data.get("state", "")).strip().lower()
+                if st in ("open", "closed"):
+                    self.state = st
+                    self.updated_at = str(data.get("updated_at", ""))
+                    self.note = str(data.get("note", "loaded"))
+                    return
+            except Exception:
+                pass
+        self.save(self.default_state, note="initialized_default")
+
+    def save(self, new_state: str, note: str = ""):
+        st = "closed" if str(new_state).strip().lower() == "closed" else "open"
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        payload = {"state": st, "updated_at": ts, "note": note}
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{self.path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, self.path)
+        self.state = st
+        self.updated_at = ts
+        self.note = note
+
+
 class ScissorDriverNode:
     """
     兼容原有话题接口 (/grip0, /release0, /grasp_trigger, /gripper_status)
-    并提供主控状态机调用的同步服务 /scissor/trigger_cut:
-      - open / close / cut (带相对位置防呆 + 剪切换向缓冲)
-      - force_open / force_close (跳过 is_open 软限位，供实验室手动测试与复位)
+    并提供同步服务 /scissor/trigger_cut:
+      - open / close / cut (带对称 13.0mm 行程与持久化状态防呆)
+      - force_open / force_close (跳过状态防呆，强制旋转 13.0mm)
+      - mark_open / mark_closed / status (不转电机，1秒校准或查询持久化开合态)
     """
 
     def __init__(self):
@@ -420,7 +456,6 @@ class ScissorDriverNode:
         self.mock_mode = bool(rospy.get_param("~mock_mode", True))
         self.scan_only_mode = bool(rospy.get_param("/robot/scan_only_mode", True))
 
-        # 支持通过 rosrun _port:=/dev/ttyUSB1 _ack_mode:=silent _cut_reopen_delay_s:=0.6 临时覆盖
         self.cfg_port = rospy.get_param("~port", rospy.get_param("/scissor/port", "/dev/ttyUSB0"))
         self.cfg_auto_detect = bool(
             rospy.get_param("~auto_detect_port", rospy.get_param("/scissor/auto_detect_port", True))
@@ -428,7 +463,7 @@ class ScissorDriverNode:
         self.cfg_slave_id = int(rospy.get_param("~slave_id", rospy.get_param("/scissor/slave_id", 1)))
         self.cfg_baudrate = int(rospy.get_param("~baudrate", rospy.get_param("/scissor/baudrate", 9600)))
         self.cfg_speed_rpm = int(rospy.get_param("/scissor/speed_rpm", 140))
-        self.cfg_grip_distance = float(rospy.get_param("/scissor/grip_distance_mm", 9.0))
+        self.cfg_grip_distance = float(rospy.get_param("/scissor/grip_distance_mm", 13.0))
         self.cfg_release_distance = float(rospy.get_param("/scissor/release_distance_mm", 13.0))
         self.cfg_wait_timeout = float(rospy.get_param("/scissor/wait_timeout_s", 4.0))
         self.cfg_max_retries = int(
@@ -444,7 +479,9 @@ class ScissorDriverNode:
             rospy.get_param("~ack_mode", rospy.get_param("/scissor/ack_mode", "auto"))
         )
         self.auto_release_after_cut = bool(rospy.get_param("/scissor/auto_release_after_cut", True))
-        self.startup_release = bool(rospy.get_param("/scissor/startup_release", True))
+        self.startup_release = bool(rospy.get_param("/scissor/startup_release", False))
+        self.state_file = str(rospy.get_param("/scissor/state_file", "~/.ws_robot_scissor_state.json"))
+        self.default_initial_state = str(rospy.get_param("/scissor/default_initial_state", "open"))
 
         self.grip_topic = rospy.get_param("~grip_topic", "/grip0")
         self.release_topic = rospy.get_param("~release_topic", "/release0")
@@ -452,7 +489,8 @@ class ScissorDriverNode:
         self.enable_grasp_trigger = bool(rospy.get_param("~enable_grasp_trigger", True))
 
         self.lock = threading.Lock()
-        self.is_open = False
+        self.state_store = ScissorStateStore(self.state_file, default_state=self.default_initial_state)
+        self.is_open = self.state_store.state == "open"
         self.hardware_offline_reason = None
         self.gripper = None
 
@@ -475,8 +513,8 @@ class ScissorDriverNode:
             if self.gripper is not None and self.gripper.ack_mode != "verified":
                 mode_status = "ready_unverified_silent"
             self._publish_status(mode_status)
-            if self.startup_release:
-                rospy.loginfo("[scissor_driver_node] 启动自动张开剪刀...")
+            if self.startup_release and not self.is_open:
+                rospy.loginfo("[scissor_driver_node] startup_release=true 且当前记录为闭合，自动张开剪刀...")
                 threading.Thread(
                     target=self._execute_safe_action, args=("open", "startup_release"), daemon=True
                 ).start()
@@ -484,12 +522,13 @@ class ScissorDriverNode:
         active_port = self.gripper.port if self.gripper is not None else f"{self.cfg_port}(离线/模拟)"
         ack_mode = self.gripper.ack_mode if self.gripper is not None else ("mock" if self.mock_mode else "offline")
         rospy.loginfo(
-            "[scissor_driver_node] v4.4 就绪 (mock_mode=%s, ack_mode=%s, port=%s, retries=%d, reopen_delay=%.2fs, service=/scissor/trigger_cut)",
-            self.mock_mode, ack_mode, active_port, self.cfg_max_retries, self.cfg_cut_reopen_delay_s,
+            "[scissor_driver_node] v6.0.0 就绪 (mock=%s, ack=%s, port=%s, grip=%.1fmm, release=%.1fmm, "
+            "state=%s @ %s, startup_release=%s, service=/scissor/trigger_cut)",
+            self.mock_mode, ack_mode, active_port, self.cfg_grip_distance, self.cfg_release_distance,
+            self.state_store.state, self.state_store.updated_at, self.startup_release,
         )
 
     def _ensure_yaml_params_loaded(self):
-        """单独 rosrun scissor_driver_node.py 时自动兜底读取 robot_params.yaml 中的 /scissor 配置"""
         if rospy.has_param("/scissor/port"):
             return
         pkg_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -540,28 +579,32 @@ class ScissorDriverNode:
     def _publish_status(self, status: str):
         self.status_pub.publish(String(data=status))
 
+    def _set_persisted_state(self, state: str, note: str):
+        self.state_store.save(state, note=note)
+        self.is_open = self.state_store.state == "open"
+
     def _do_grip(self) -> bool:
         if self.mock_mode:
-            rospy.loginfo("[scissor_driver_node][MOCK] 模拟剪刀闭合剪切（真机未动）...")
-            time.sleep(0.4)
-            self.is_open = False
+            rospy.loginfo("[scissor_driver_node][MOCK] 模拟剪刀闭合剪切 (%.1fmm)...", self.cfg_grip_distance)
+            time.sleep(0.15)
+            self._set_persisted_state("closed", "mock_grip")
             return True
         if self.gripper is None:
             raise RuntimeError(self.hardware_offline_reason or "ERR_OFFLINE: 剪刀硬件离线")
         ack_ok = self.gripper.grip()
-        self.is_open = False
+        self._set_persisted_state("closed", "grip_verified" if ack_ok else "grip_silent")
         return ack_ok
 
     def _do_release(self) -> bool:
         if self.mock_mode:
-            rospy.loginfo("[scissor_driver_node][MOCK] 模拟剪刀张开（真机未动）...")
-            time.sleep(0.4)
-            self.is_open = True
+            rospy.loginfo("[scissor_driver_node][MOCK] 模拟剪刀张开 (%.1fmm)...", self.cfg_release_distance)
+            time.sleep(0.15)
+            self._set_persisted_state("open", "mock_release")
             return True
         if self.gripper is None:
             raise RuntimeError(self.hardware_offline_reason or "ERR_OFFLINE: 剪刀硬件离线")
         ack_ok = self.gripper.release()
-        self.is_open = True
+        self._set_persisted_state("open", "release_verified" if ack_ok else "release_silent")
         return ack_ok
 
     def _format_ack_suffix(self, ack_ok: bool) -> str:
@@ -574,6 +617,28 @@ class ScissorDriverNode:
     def _execute_safe_action(self, command: str, status_tag: str = None):
         tag = status_tag or command
         with self.lock:
+            # 纯软件状态校准与查询命令无需连接硬件即可执行
+            if command == "mark_open":
+                self._set_persisted_state("open", "manual_mark_open")
+                msg = f"OK: 已将剪刀状态标记为 open（电机未动作，已写入 {self.state_store.path}）"
+                rospy.loginfo("[scissor_driver_node] %s", msg)
+                self._publish_status("marked_open")
+                return True, msg
+
+            if command == "mark_closed":
+                self._set_persisted_state("closed", "manual_mark_closed")
+                msg = f"OK: 已将剪刀状态标记为 closed（电机未动作，已写入 {self.state_store.path}）"
+                rospy.loginfo("[scissor_driver_node] %s", msg)
+                self._publish_status("marked_closed")
+                return True, msg
+
+            if command == "status":
+                msg = (
+                    f"OK: state={self.state_store.state}, updated_at={self.state_store.updated_at}, "
+                    f"grip={self.cfg_grip_distance:.1f}mm, release={self.cfg_release_distance:.1f}mm"
+                )
+                return True, msg
+
             if not self.mock_mode and self.gripper is None:
                 rospy.loginfo("[scissor_driver_node] 剪刀此前离线，正在自动尝试重新探测串口...")
                 if not self._init_hardware(allow_raise=False):
@@ -583,9 +648,9 @@ class ScissorDriverNode:
                     return False, msg
 
             try:
-                if command in ("open", "force_open"):
-                    if command == "open" and self.is_open:
-                        msg = "OK_SKIPPED: 剪刀已处于张开状态，跳过重复松开（如需强制请用 force_open）"
+                if command in ("open", "release", "force_open"):
+                    if command in ("open", "release") and self.is_open:
+                        msg = "OK_SKIPPED: 剪刀当前记录为张开态，跳过重复松开（零电机动作；如需强制请用 force_open）"
                         rospy.loginfo("[scissor_driver_node] %s", msg)
                         return True, msg
                     self._publish_status(tag)
@@ -593,9 +658,9 @@ class ScissorDriverNode:
                     self._publish_status(tag + "_done")
                     return True, "OK: 剪刀张开完成" + self._format_ack_suffix(ack_ok)
 
-                if command in ("close", "force_close"):
-                    if command == "close" and not self.is_open and tag != "grip":
-                        msg = "OK_SKIPPED: 剪刀已处于闭合状态，跳过重复闭合（如需强制请用 force_close）"
+                if command in ("close", "grip", "force_close"):
+                    if command in ("close", "grip") and not self.is_open and tag != "grip":
+                        msg = "OK_SKIPPED: 剪刀当前记录为闭合态，跳过重复闭合（如需强制请用 force_close）"
                         rospy.loginfo("[scissor_driver_node] %s", msg)
                         return True, msg
                     self._publish_status(tag)
@@ -607,7 +672,7 @@ class ScissorDriverNode:
                     self._publish_status("cut")
                     ack_ok = True
                     if not self.is_open:
-                        rospy.logwarn("[scissor_driver_node] 执行 cut 前检测到未张开，先自动张开再剪切")
+                        rospy.logwarn("[scissor_driver_node] 执行 cut 前记录为闭合态，先张开 %.1fmm 再剪切", self.cfg_release_distance)
                         ack_ok &= self._do_release()
                         if self.cfg_cut_reopen_delay_s > 0:
                             time.sleep(self.cfg_cut_reopen_delay_s)
@@ -615,18 +680,18 @@ class ScissorDriverNode:
                     if self.auto_release_after_cut:
                         if self.cfg_cut_reopen_delay_s > 0:
                             rospy.loginfo(
-                                "[scissor_driver_node] 闭合完成，等待 %.2fs 换向缓冲后自动张开...",
-                                self.cfg_cut_reopen_delay_s,
+                                "[scissor_driver_node] 闭合 %.1fmm 完成，等待 %.2fs 换向缓冲后反向张开 %.1fmm...",
+                                self.cfg_grip_distance, self.cfg_cut_reopen_delay_s, self.cfg_release_distance,
                             )
                             time.sleep(self.cfg_cut_reopen_delay_s)
                         ack_ok &= self._do_release()
                     self._publish_status("cut_done")
-                    base_msg = "OK: 剪切完成" + ("并已自动张开复位" if self.auto_release_after_cut else "")
+                    base_msg = "OK: 剪切完成" + ("并已反向等圈张开复位" if self.auto_release_after_cut else "")
                     return True, base_msg + self._format_ack_suffix(ack_ok)
 
                 return (
                     False,
-                    f"ERR_UNKNOWN_CMD: 未知剪刀指令 '{command}'，支持: open / close / cut / force_open / force_close",
+                    f"ERR_UNKNOWN_CMD: 未知剪刀指令 '{command}'，支持: open / close / cut / force_open / force_close / mark_open / mark_closed / status",
                 )
             except Exception as exc:
                 rospy.logerr("[scissor_driver_node] 剪刀动作 %s 失败: %s", tag, exc)

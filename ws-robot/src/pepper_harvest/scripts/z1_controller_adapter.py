@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-宇树 Z1 机械臂统一控制适配层 (v5.0: 两步安全展开 forward->overview + 止抖静置 + link00 坐标系透明播报)
+宇树 Z1 机械臂统一控制适配层 (v6.0.0: 舍弃前探 forward 直达 overview + 发布实时法兰位姿 + 起点限位裕度修复)
 
-v5.0 核心升级：
-1. ensure_ready_state(): 动臂前先在终端明确播报 link00 坐标系定义、过渡位姿 forward 坐标、
-   全景观测位姿 overview 坐标（法兰/相机/19cm 剪刀尖）与推荐树干摆放距离（+X=105cm）；
-2. 两步安全展开：先 labelRun("forward") 脱离折叠奇异区，再以五次多项式 S 曲线平滑移动到
-   overview 全景观测位姿 ([+26.0, 0.0, +24.5] cm)，并强制静置 unfold_settle_s (2.5s) 彻底消除相机晃动；
-3. 完整保留 v4 的 UDP 3s 握手等待、全路径 20 点 IK/限位/奇异预检、JOINTCTRL 五次多项式追踪与非阻塞安全退出。
+v6.0.0 核心升级：
+1. 【舍弃会前探撞叶的 labelRun("forward")】：
+   默认 use_forward_unfold=false，机械臂从折叠/PASSIVE 态直接以温和 JOINTCTRL 五次多项式 S 曲线
+   平滑抬升到 overview 位姿 ([+20.0, 0.0, +26.0] cm，对应 D435i RGB 光心 [+23.25, +2.40, +33.40] cm，
+   离地 66.9 cm)，全程 19 cm 剪刀尖最大前伸 <= 39.0 cm（85 cm 树干 + 40 cm 树冠最外叶 45 cm，净空 +6.0 cm）。
+   仍保留 use_forward_unfold=true 作为一键回退开关。
+2. 【修复折叠零位起点触发 J3 限位裕度误拒 Bug】：
+   check_pose_reachable() 对终点 q_sol 严格执行 [q_min+margin, q_max-margin]，
+   对中间路径点允许从靠近限位的 q_start（如 PASSIVE 零位 q2≈0, q3≈0）向安全区平滑离开，
+   同时绝不允许向硬件限位外或未远离限位的方向越界。
+3. 【实时发布 /harvest/flange_pose (PoseStamped, link00)】：
+   基于 z1_sdk 官方 forwardKinematics(q, 6) 以 50 Hz 发布精确末端法兰位姿，
+   为 red_detector_node 的 3D 锚点重投影单果锁定提供零误差实时位姿源。
 """
 
 import math
@@ -19,7 +26,7 @@ from typing import Callable, Optional, Tuple
 
 import numpy as np
 import rospy
-from geometry_msgs.msg import Pose
+from geometry_msgs.msg import Pose, PoseStamped
 from sensor_msgs.msg import JointState
 
 
@@ -36,6 +43,38 @@ def quaternion_to_rotation_matrix(q: np.ndarray) -> np.ndarray:
     )
 
 
+def rotation_matrix_to_quaternion(R: np.ndarray) -> np.ndarray:
+    """3x3 旋转矩阵 -> [qx, qy, qz, qw] 单位四元数"""
+    trace = float(np.trace(R))
+    if trace > 0.0:
+        s = 0.5 / math.sqrt(trace + 1.0)
+        w = 0.25 / s
+        x = (R[2, 1] - R[1, 2]) * s
+        y = (R[0, 2] - R[2, 0]) * s
+        z = (R[1, 0] - R[0, 1]) * s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = 2.0 * math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2])
+        w = (R[2, 1] - R[1, 2]) / s
+        x = 0.25 * s
+        y = (R[0, 1] + R[1, 0]) / s
+        z = (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = 2.0 * math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2])
+        w = (R[0, 2] - R[2, 0]) / s
+        x = (R[0, 1] + R[1, 0]) / s
+        y = 0.25 * s
+        z = (R[1, 2] + R[2, 1]) / s
+    else:
+        s = 2.0 * math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1])
+        w = (R[1, 0] - R[0, 1]) / s
+        x = (R[0, 2] + R[2, 0]) / s
+        y = (R[1, 2] + R[2, 1]) / s
+        z = 0.25 * s
+    q = np.array([x, y, z, w], dtype=np.float64)
+    n = float(np.linalg.norm(q))
+    return q / max(n, 1e-9)
+
+
 def rotation_matrix_to_rpy(R: np.ndarray) -> Tuple[float, float, float]:
     """3x3 旋转矩阵 -> (roll, pitch, yaw) ZYX 欧拉角（仅在无 SDK homoToPosture 时兜底）"""
     roll = math.atan2(float(R[2, 1]), float(R[2, 2]))
@@ -45,7 +84,7 @@ def rotation_matrix_to_rpy(R: np.ndarray) -> Tuple[float, float, float]:
 
 
 class Z1ControllerAdapter:
-    """宇树 Z1 统一运动控制、全路径 IK/奇异预检与五次多项式关节轨迹执行器"""
+    """宇树 Z1 统一运动控制、全路径 IK/奇异预检与五次多项式关节轨迹执行器 (v6.0.0)"""
 
     JOINT_NAMES = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
     BASE_FLOOR_HEIGHT_CM = 33.5
@@ -55,29 +94,34 @@ class Z1ControllerAdapter:
         self.backend = "mock" if mock_mode else rospy.get_param("/robot/control_backend", "z1_sdk")
         self.z1_traj_mode = str(rospy.get_param("/robot/z1_traj_mode", "jointctrl")).strip().lower()
         self.home_pose = np.asarray(
-            rospy.get_param("/robot/home_pose", [0.26, 0.0, 0.245, 0.0, 0.0, 0.0]), dtype=np.float64
+            rospy.get_param("/robot/home_pose", [0.20, 0.0, 0.260, 0.0, 0.0, 0.0]), dtype=np.float64
         )
         self.movej_speed = float(rospy.get_param("/robot/movej_speed", 0.45))
         self.movel_speed = float(rospy.get_param("/robot/movel_approach_speed", 0.08))
-        self.approach_step_m = float(rospy.get_param("/robot/approach_step_m", 0.01))
         self.move_timeout_s = float(rospy.get_param("/robot/move_timeout_s", 12.0))
         self.min_traj_duration_s = float(rospy.get_param("/robot/min_traj_duration_s", 1.0))
         self.max_joint_jump = float(rospy.get_param("/robot/max_joint_jump_rad", 1.8))
         self.joint_limit_margin = float(rospy.get_param("/robot/joint_limit_margin_rad", 0.05))
         self.path_check_samples = int(rospy.get_param("/robot/path_check_samples", 20))
 
-        # v5.0 两步展开与全景观测止抖参数
+        # v6.0.0 展开与全景观测止抖参数
         self.unfold_before_scan = bool(rospy.get_param("/robot/unfold_before_scan", True))
+        self.use_forward_unfold = bool(rospy.get_param("/robot/use_forward_unfold", False))
         self.unfold_label = str(rospy.get_param("/robot/unfold_label", "forward"))
+        self.unfold_max_speed = float(rospy.get_param("/robot/unfold_max_speed", 0.35))
         self.use_overview_pose = bool(rospy.get_param("/robot/use_overview_pose", True))
         self.overview_pose_flange = np.asarray(
-            rospy.get_param("/robot/overview_pose_flange_m", [0.26, 0.0, 0.245]), dtype=np.float64
+            rospy.get_param("/robot/overview_pose_flange_m", [0.20, 0.0, 0.260]), dtype=np.float64
         )
         self.unfold_settle_s = float(rospy.get_param("/robot/unfold_settle_s", 2.5))
-        self.recommended_trunk_dist_m = float(rospy.get_param("/robot/recommended_trunk_dist_m", 1.05))
+        self.recommended_trunk_dist_m = float(rospy.get_param("/robot/recommended_trunk_dist_m", 0.85))
+        self.canopy_radius_m = float(rospy.get_param("/robot/canopy_radius_m", 0.40))
         self.tcp_offset = np.asarray(
             rospy.get_param("/robot/tcp_offset_m", [0.19, 0.0, 0.0]), dtype=np.float64
         )
+        self.base_frame = str(rospy.get_param("/robot/base_frame", "link00"))
+        self.flange_frame = str(rospy.get_param("/robot/flange_frame", "link06"))
+        self.flange_pose_topic = str(rospy.get_param("/robot/flange_pose_topic", "/harvest/flange_pose"))
 
         self.current_T = np.eye(4, dtype=np.float64)
         self.current_T[:3, 3] = self.home_pose[:3]
@@ -89,12 +133,32 @@ class Z1ControllerAdapter:
         self._stop_state_thread = False
         self._state_thread = None
 
+        self.flange_pose_pub = rospy.Publisher(self.flange_pose_topic, PoseStamped, queue_size=10)
+
         if self.backend == "z1_sdk":
             self._init_z1_sdk()
         elif self.backend == "moveit":
             self._init_moveit()
         else:
-            rospy.loginfo("[Z1ControllerAdapter] v5.0 运行在 MOCK 干跑模式。")
+            rospy.loginfo("[Z1ControllerAdapter] v6.0.0 运行在 MOCK 干跑模式。")
+            self._publish_flange_pose(self.current_T)
+
+    def _publish_flange_pose(self, T_bf: np.ndarray):
+        try:
+            q = rotation_matrix_to_quaternion(T_bf[:3, :3])
+            msg = PoseStamped()
+            msg.header.stamp = rospy.Time.now()
+            msg.header.frame_id = self.base_frame
+            msg.pose.position.x = float(T_bf[0, 3])
+            msg.pose.position.y = float(T_bf[1, 3])
+            msg.pose.position.z = float(T_bf[2, 3])
+            msg.pose.orientation.x = float(q[0])
+            msg.pose.orientation.y = float(q[1])
+            msg.pose.orientation.z = float(q[2])
+            msg.pose.orientation.w = float(q[3])
+            self.flange_pose_pub.publish(msg)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Backend 1 (默认): Unitree z1_sdk (unitree_arm_interface)
@@ -116,7 +180,6 @@ class Z1ControllerAdapter:
         self.z1_arm = unitree_arm_interface.ArmInterface(hasGripper=False)
         self.z1_arm.loopOn()
 
-        # 等待与 ./z1_ctrl 建立稳定 UDP 握手（最多 3.0s）
         t0 = time.time()
         connected = False
         while time.time() - t0 < 3.0:
@@ -140,15 +203,18 @@ class Z1ControllerAdapter:
         self._state_thread = threading.Thread(target=self._z1_state_publish_loop, daemon=True)
         self._state_thread.start()
         rospy.loginfo(
-            "[Z1ControllerAdapter] v5.0 z1_sdk 后端已就绪 (traj_mode=%s, dt=%.4fs, state=%s)，正在 100Hz 发布 %s",
+            "[Z1ControllerAdapter] v6.0.0 z1_sdk 后端已就绪 (traj_mode=%s, dt=%.4fs, state=%s)，"
+            "正在发布 %s (100Hz) 与 %s (50Hz)",
             self.z1_traj_mode,
             float(self.z1_arm._ctrlComp.dt),
             self.z1_arm.getCurrentState(),
             joint_topic,
+            self.flange_pose_topic,
         )
 
     def _z1_state_publish_loop(self):
         rate = rospy.Rate(100)
+        tick = 0
         while not rospy.is_shutdown() and not self._stop_state_thread:
             try:
                 q = list(self.z1_arm.lowstate.getQ())
@@ -164,39 +230,56 @@ class Z1ControllerAdapter:
                 msg.velocity = qd
                 msg.effort = tau
                 self.joint_pub.publish(msg)
+
+                tick += 1
+                if tick % 2 == 0 and len(q) == 6:
+                    T_bf = np.asarray(
+                        self.z1_arm._ctrlComp.armModel.forwardKinematics(np.asarray(q, dtype=np.float64), 6),
+                        dtype=np.float64,
+                    )
+                    self._publish_flange_pose(T_bf)
             except Exception as exc:
                 rospy.logwarn_throttle(5.0, "[Z1ControllerAdapter] 读取 z1_sdk lowstate 失败: %s", exc)
             rate.sleep()
 
     def _log_unfold_coordinate_briefing(self):
-        """动臂前在终端清晰播报 link00 坐标系定义、目标展开位置与推荐辣椒树摆放距离。"""
+        """动臂前在终端清晰播报 link00 坐标系定义、直达 overview 目标位姿与 85 cm 树干摆放基准。"""
         ov = self.overview_pose_flange
         ov_cm = ov * 100.0
         tip_cm = (ov + self.tcp_offset) * 100.0
         ov_floor_cm = self.BASE_FLOOR_HEIGHT_CM + ov_cm[2]
         trunk_cm = self.recommended_trunk_dist_m * 100.0
+        leaf_cm = (self.recommended_trunk_dist_m - self.canopy_radius_m) * 100.0
+        unfold_mode_str = (
+            f"两步展开: labelRun('{self.unfold_label}') -> overview"
+            if self.use_forward_unfold
+            else "直达观测位 (已舍弃前探 forward，JOINTCTRL 温和五次多项式平滑抬升)"
+        )
         rospy.loginfo(
-            "[Z1ControllerAdapter] ===== 展开前位姿与坐标系播报 (link00) =====\n"
-            "  坐标系定义: 原点=Z1底座中心(履带车不锈钢顶板表面, 离地 %.1f cm) | +X=机械臂正前方(朝向辣椒树) | +Y=正前方左侧 | +Z=竖直向上\n"
-            "  推荐树干摆放: 树干中心位于底座正前方 +X=%.0f cm (100~108 cm), 最外层枝叶距底座约 %.0f cm, 树放地面无需垫凳子\n"
-            "  步骤 1/2 (过渡展开): labelRun('%s') -> 法兰约 [+36.9, +0.1, +41.6] cm (离地 75.1 cm)\n"
-            "  步骤 2/2 (全景观测): overview 位姿 (%s) -> 法兰 [%+.1f, %+.1f, %+.1f] cm (离地 %.1f cm), 19cm剪刀尖 X=%+.1f cm\n"
+            "[Z1ControllerAdapter] ===== 展开前位姿与坐标系播报 (link00, v6.0.0) =====\n"
+            "  坐标系定义: 原点=Z1底座中心(顶板离地 %.1f cm) | +X=机械臂正前方 | +Y=左侧 | +Z=竖直向上\n"
+            "  推荐树干摆放: 树干正对 D435i RGB 光学中心(前视最右镜头, Y≈+2.4cm), 距底座 +X=%.0f cm (最外层枝叶约 %.0f cm)\n"
+            "  展开模式: %s\n"
+            "  全景观测位 (%s): 法兰 [%+.1f, %+.1f, %+.1f] cm (离地 %.1f cm), "
+            "19cm剪刀尖 X=%+.1f cm (距最外叶净空 %+.1f cm)\n"
             "  止抖等待: 到位后强制静置 %.1f 秒，待机械臂与 D435i 相机完全止抖后再锁目标。",
             self.BASE_FLOOR_HEIGHT_CM,
             trunk_cm,
-            trunk_cm - 50.0,
-            self.unfold_label,
+            leaf_cm,
+            unfold_mode_str,
             "已启用" if self.use_overview_pose else "已关闭",
-            ov_cm[0], ov_cm[1], ov_cm[2], ov_floor_cm, tip_cm[0],
+            ov_cm[0], ov_cm[1], ov_cm[2], ov_floor_cm,
+            tip_cm[0], leaf_cm - tip_cm[0],
             self.unfold_settle_s,
         )
 
     def ensure_ready_state(self):
         """
-        v5.0 两步安全展开：
-        1. 若机械臂处于 PASSIVE 或折叠零位：先执行 labelRun("forward") 脱离折叠奇异区；
-        2. 若启用 use_overview_pose：平滑移动到 overview 全景观测位姿（正对 50~80cm 辣椒带中线）；
-        3. 到位后强制静置 unfold_settle_s (默认 2.5s)，彻底消除展开晃动后再读取相机 3D 坐标。
+        v6.0.0 安全展开：
+        - 默认 use_forward_unfold=false：直接从折叠/PASSIVE 态以温和 JOINTCTRL S 曲线抬升至 overview，
+          绝不向前探出超过 overview，彻底避免撞击 85cm 树干 / 40cm 树冠外叶；
+        - 若手动将 use_forward_unfold=true：兼容旧版 labelRun("forward") -> overview 两步展开；
+        - 到位后强制静置 unfold_settle_s (默认 2.5s) 止抖。
         """
         if not self.unfold_before_scan:
             return
@@ -206,8 +289,9 @@ class Z1ControllerAdapter:
             if self.use_overview_pose:
                 self.current_T = np.eye(4, dtype=np.float64)
                 self.current_T[:3, 3] = self.overview_pose_flange.copy()
+                self._publish_flange_pose(self.current_T)
                 rospy.loginfo(
-                    "[Z1ControllerAdapter][MOCK] 已模拟展开至 overview 位姿 flange=%s m",
+                    "[Z1ControllerAdapter][MOCK] 已模拟直达 overview 位姿 flange=%s m",
                     np.round(self.overview_pose_flange, 3),
                 )
             return
@@ -225,30 +309,37 @@ class Z1ControllerAdapter:
 
         if is_passive or is_folded:
             self._log_unfold_coordinate_briefing()
-            rospy.loginfo(
-                "[Z1ControllerAdapter] 检测到机械臂处于折叠/PASSIVE状态 (state=%s, ||q1..3||=%.3f)，"
-                "先执行步骤 1/2: labelRun('%s')...",
-                state, float(np.linalg.norm(q[:3])), self.unfold_label,
-            )
-            self.z1_arm.setWait(True)
-            self.z1_arm.labelRun(self.unfold_label)
-            time.sleep(0.4)
+            if self.use_forward_unfold:
+                rospy.loginfo(
+                    "[Z1ControllerAdapter] (兼容模式) 检测到折叠/PASSIVE (state=%s, ||q1..3||=%.3f)，先执行 labelRun('%s')...",
+                    state, float(np.linalg.norm(q[:3])), self.unfold_label,
+                )
+                self.z1_arm.setWait(True)
+                self.z1_arm.labelRun(self.unfold_label)
+                time.sleep(0.4)
 
             if self.use_overview_pose:
                 rospy.loginfo(
-                    "[Z1ControllerAdapter] 执行步骤 2/2: 平滑移动至 overview 全景观测位姿 flange=%s m...",
-                    np.round(self.overview_pose_flange, 3),
+                    "[Z1ControllerAdapter] 平滑抬升至 overview 全景观测位姿 flange=%s m (max_speed=%.2f rad/s)...",
+                    np.round(self.overview_pose_flange, 3), self.unfold_max_speed,
                 )
                 ok_ov = self.move_to_pose(
                     self.overview_pose_flange,
                     np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
                     linear=False,
+                    max_speed=self.unfold_max_speed,
                 )
                 if not ok_ov:
-                    rospy.logwarn(
-                        "[Z1ControllerAdapter] overview 位姿预检/移动未成功，将安全保持在 '%s' 位姿继续观测。",
-                        self.unfold_label,
-                    )
+                    if self.use_forward_unfold:
+                        rospy.logwarn(
+                            "[Z1ControllerAdapter] overview 移动未成功，将安全保持在 '%s' 位姿继续观测。",
+                            self.unfold_label,
+                        )
+                    else:
+                        raise RuntimeError(
+                            "直接从折叠态抬升至 overview 预检未通过，机械臂已保持静止以保安全！\n"
+                            "一分钟恢复方案：在 robot_params.yaml 中临时将 use_forward_unfold 改为 true 后重试。"
+                        )
 
             rospy.loginfo(
                 "[Z1ControllerAdapter] 展开到位，强制静置 %.1f 秒等待机械臂与相机完全止抖...",
@@ -263,11 +354,32 @@ class Z1ControllerAdapter:
             )
         else:
             flange_now = self.get_current_flange_pos()
-            rospy.loginfo(
-                "[Z1ControllerAdapter] 机械臂已处于展开状态 (state=%s, 法兰=[%.3f, %.3f, %.3f] m)，跳过重复展开。",
-                state, flange_now[0], flange_now[1], flange_now[2],
-            )
-            time.sleep(0.3)
+            ov_err = float(np.linalg.norm(flange_now - self.overview_pose_flange))
+            if self.use_overview_pose and ov_err > 0.03:
+                rospy.loginfo(
+                    "[Z1ControllerAdapter] 机械臂已展开但不在 overview 位姿 (偏差 %.3fm > 0.03m)，先平滑回到 overview 并止抖...",
+                    ov_err,
+                )
+                ok_ov = self.move_to_pose(
+                    self.overview_pose_flange,
+                    np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+                    linear=False,
+                )
+                if ok_ov:
+                    rospy.loginfo(
+                        "[Z1ControllerAdapter] 已回到 overview，静置 %.1f 秒等待相机止抖...",
+                        self.unfold_settle_s,
+                    )
+                    time.sleep(max(0.0, self.unfold_settle_s))
+                else:
+                    rospy.logwarn("[Z1ControllerAdapter] 回 overview 位姿未成功，将在当前位置继续。")
+                    time.sleep(0.3)
+            else:
+                rospy.loginfo(
+                    "[Z1ControllerAdapter] 机械臂已处于 overview 展开位姿 (state=%s, 法兰=[%.3f, %.3f, %.3f] m)，跳过重复展开。",
+                    state, flange_now[0], flange_now[1], flange_now[2],
+                )
+                time.sleep(0.3)
 
     # ------------------------------------------------------------------
     # Backend 2 (可选): ROS 1 MoveIt
@@ -297,7 +409,6 @@ class Z1ControllerAdapter:
         return self.current_q_mock.copy()
 
     def get_current_flange_transform(self) -> np.ndarray:
-        """返回完整的 4x4 齐次变换矩阵 T_base_flange（含旋转和平移）。"""
         if self.backend == "z1_sdk" and self.z1_arm is not None:
             q = self.get_current_joint_positions()
             return np.asarray(
@@ -335,11 +446,11 @@ class Z1ControllerAdapter:
         q_ref: Optional[np.ndarray] = None,
     ) -> Tuple[bool, str, Optional[np.ndarray]]:
         """
-        下发运动前的严格 3 级离线预检：
-        1. 优先用 checkInWorkSpace=False 在 q_ref 附近求连续分支 IK（不翻腕），失败才用 True 兜底；
-        2. 检查最大单关节跳变 <= max_joint_jump_rad；
-        3. 沿 q_ref -> q_sol 均匀抽检 path_check_samples (默认 20) 个中间关节态，
-           逐点校验官方限位 [qmin+margin, qmax-margin] 与 checkInSingularity(q_mid)。
+        下发运动前的严格 3 级离线预检 (v6.0.0)：
+        1. 优先用 checkInWorkSpace=False 在 q_ref 附近求连续分支 IK，失败再用 True 兜底；
+        2. 校验终点 q_sol 严格落在 [q_min_hw + margin, q_max_hw - margin] 且单关节跳变 <= max_joint_jump_rad；
+        3. 沿 q_start -> q_sol 抽检 path_check_samples 个中间态：允许从贴近限位的 q_start（如 PASSIVE 零位）
+           向安全区离开，但严禁任何点越出硬件限位或进入奇异区。
         """
         if self.backend != "z1_sdk" or self.z1_arm is None:
             return True, "OK(non-sdk)", None
@@ -366,15 +477,26 @@ class Z1ControllerAdapter:
         if dq_max > self.max_joint_jump:
             return False, f"关节跳变过大(dq={dq_max:.2f}rad > {self.max_joint_jump:.2f})", q_sol
 
-        q_min = np.asarray(model.getJointQMin(), dtype=np.float64).reshape(6) + self.joint_limit_margin
-        q_max = np.asarray(model.getJointQMax(), dtype=np.float64).reshape(6) - self.joint_limit_margin
+        q_min_hw = np.asarray(model.getJointQMin(), dtype=np.float64).reshape(6)
+        q_max_hw = np.asarray(model.getJointQMax(), dtype=np.float64).reshape(6)
+        q_min_safe = q_min_hw + self.joint_limit_margin
+        q_max_safe = q_max_hw - self.joint_limit_margin
+
+        # 终点必须严格处于安全裕度内
+        if np.any(q_sol < q_min_safe) or np.any(q_sol > q_max_safe):
+            bad_j = int(np.argmax((q_sol < q_min_safe) | (q_sol > q_max_safe))) + 1
+            return False, f"终点触发 J{bad_j} 关节限位安全裕度", q_sol
+
+        # 中间路径允许从贴边起点（如 PASSIVE q2=0, q3=0）向安全区平滑离开，但不得越过硬件限位
+        q_min_path = np.maximum(q_min_hw, np.minimum(q_min_safe, q_start - 0.005))
+        q_max_path = np.minimum(q_max_hw, np.maximum(q_max_safe, q_start + 0.005))
         samples = max(2, self.path_check_samples)
 
         for i in range(1, samples + 1):
             alpha = i / float(samples)
             q_mid = (1.0 - alpha) * q_start + alpha * q_sol
-            if np.any(q_mid < q_min) or np.any(q_mid > q_max):
-                bad_j = int(np.argmax((q_mid < q_min) | (q_mid > q_max))) + 1
+            if np.any(q_mid < q_min_path) or np.any(q_mid > q_max_path):
+                bad_j = int(np.argmax((q_mid < q_min_path) | (q_mid > q_max_path))) + 1
                 return False, f"路径点 {i}/{samples} 触发 J{bad_j} 关节限位保护", q_sol
             if bool(model.checkInSingularity(q_mid)):
                 return False, f"路径点 {i}/{samples} 进入 J1/J5 共轴奇异区", q_sol
@@ -395,7 +517,7 @@ class Z1ControllerAdapter:
 
         if self.backend == "mock":
             rospy.loginfo("[Z1ControllerAdapter][MOCK] JOINTCTRL S曲线 -> q=%s", np.round(q_goal, 3))
-            time.sleep(0.2)
+            time.sleep(0.15)
             self.current_q_mock = q_goal.copy()
             return True
 
@@ -414,7 +536,13 @@ class Z1ControllerAdapter:
         v_limit = min(float(max_speed or self.movej_speed), 0.5 * hw_speed_max)
         v_limit = max(v_limit, 0.1)
         duration = max(self.min_traj_duration_s, 1.875 * max_delta / v_limit)
-        duration = min(duration, self.move_timeout_s)
+        if duration > self.move_timeout_s:
+            rospy.logerr(
+                "[Z1ControllerAdapter] 所需安全轨迹时长 %.2fs 超过 move_timeout_s=%.2fs "
+                "(max_delta=%.2f rad, v_limit=%.2f rad/s)，拒绝超速执行！",
+                duration, self.move_timeout_s, max_delta, v_limit,
+            )
+            return False
 
         dt = max(float(self.z1_arm._ctrlComp.dt), 0.002)
         steps = max(1, int(math.ceil(duration / dt)))
@@ -468,6 +596,7 @@ class Z1ControllerAdapter:
         linear: bool = False,
         abort_check: Optional[Callable[[], bool]] = None,
         q_hint: Optional[np.ndarray] = None,
+        max_speed: Optional[float] = None,
     ) -> bool:
         pos = np.asarray(position, dtype=np.float64)
         quat = np.asarray(quaternion, dtype=np.float64)
@@ -478,18 +607,21 @@ class Z1ControllerAdapter:
                 "[Z1ControllerAdapter][MOCK] %s -> pos=(%.3f, %.3f, %.3f)",
                 mode_str, pos[0], pos[1], pos[2],
             )
-            steps = 8 if linear else 4
+            steps = 6 if linear else 3
             for _ in range(steps):
                 if abort_check is not None and abort_check():
                     rospy.logwarn("[Z1ControllerAdapter][MOCK] 收到安全中断，立即停止!")
                     return False
-                time.sleep(0.05)
+                time.sleep(0.04)
             self.current_T[:3, :3] = quaternion_to_rotation_matrix(quat)
             self.current_T[:3, 3] = pos.copy()
+            self._publish_flange_pose(self.current_T)
             return True
 
         if self.backend == "z1_sdk":
-            return self._move_z1_sdk(pos, quat, linear=linear, abort_check=abort_check, q_hint=q_hint)
+            return self._move_z1_sdk(
+                pos, quat, linear=linear, abort_check=abort_check, q_hint=q_hint, max_speed=max_speed
+            )
 
         if self.backend == "moveit":
             return self._move_moveit(pos, quat, linear=linear, abort_check=abort_check)
@@ -506,6 +638,9 @@ class Z1ControllerAdapter:
     ) -> bool:
         target_vec = np.asarray(posture, dtype=np.float64).reshape(6)
         armState = self.z1_mod.ArmFSMState
+
+        if float(np.linalg.norm(self.get_current_flange_pos() - target_pos)) < 0.002:
+            return True
 
         self.z1_arm.setWait(False)
         if use_linear:
@@ -538,7 +673,7 @@ class Z1ControllerAdapter:
             cur_pos = self.get_current_flange_pos()
             pos_err = float(np.linalg.norm(cur_pos - target_pos))
 
-            if (entered_moving and st == armState.JOINTCTRL) or pos_err < 0.012:
+            if (entered_moving and st == armState.JOINTCTRL) or (entered_moving and pos_err < 0.002):
                 return True
 
             if time.time() - t0 > self.move_timeout_s:
@@ -559,6 +694,7 @@ class Z1ControllerAdapter:
         linear: bool,
         abort_check,
         q_hint: Optional[np.ndarray] = None,
+        max_speed: Optional[float] = None,
     ) -> bool:
         if q_hint is not None:
             q_sol = np.asarray(q_hint, dtype=np.float64).reshape(6)
@@ -569,24 +705,9 @@ class Z1ControllerAdapter:
                 return False
 
         if not linear and self.z1_traj_mode == "jointctrl":
-            return self.move_to_joint_positions(q_sol, abort_check=abort_check)
+            return self.move_to_joint_positions(q_sol, max_speed=max_speed, abort_check=abort_check)
 
         T = self._pose_to_homo(pos, quat)
-        if linear and abort_check is not None:
-            start_pos = self.get_current_flange_pos()
-            dist = float(np.linalg.norm(pos - start_pos))
-            num_steps = max(1, int(math.ceil(dist / max(self.approach_step_m, 0.005))))
-            for i in range(1, num_steps + 1):
-                if abort_check():
-                    return False
-                wp = start_pos + (i / float(num_steps)) * (pos - start_pos)
-                T_wp = T.copy()
-                T_wp[:3, 3] = wp
-                posture = self._homo_to_z1_posture(T_wp)
-                if not self._exec_z1_nonblocking(posture, True, wp, abort_check):
-                    return False
-            return True
-
         posture = self._homo_to_z1_posture(T)
         return self._exec_z1_nonblocking(posture, linear, pos, abort_check)
 

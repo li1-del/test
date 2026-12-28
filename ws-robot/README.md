@@ -1,278 +1,156 @@
-# 宇树 Z1 辣椒遮挡主动视角调节与采摘系统（ws-robot v5.0.2 保姆级操作手册）
+# ws-robot v6.0.0 — View-to-Cut 主动视角调节与辣椒采摘系统（权威实验室操作手册）
 
-> **适用环境**：NVIDIA Jetson AGX Orin 32GB（Ubuntu 20.04 + ROS 1 Noetic）+ 宇树 Z1 机械臂（履带车不锈钢顶板）+ Intel RealSense D435i（手眼安装）+ 19 cm DRV8825 USB-RS485 电动剪刀。
->
-> **本版核心目标**：**不垫凳子直接放地上**也能一次看全整棵辣椒树、展开后自动止抖、扇形扫描自动**正视辣椒不再仰视**、剪刀连续剪切不再丢 Modbus 应答、且每次实验自动留存现场黑匣子！
+> **核心研究框架**：*View-to-Cut: Action-Conditioned Visuo-Physical Active Perception for Long-Tool Robotic Harvesting*（面向长执行器采摘的视-物耦合主动感知）  
+> **硬件平台**：NVIDIA Jetson AGX Orin 32GB (Ubuntu 20.04, ROS 1 Noetic, 系统 Python 3.8) + 宇树 Z1 机械臂（独立 `./z1_ctrl` + `z1_sdk`，**不混用 `z1_ros`**）+ 眼在手上 Intel RealSense D435i + 19 cm DRV8825 USB-RS485 电动剪刀。
 
-## 一、先看懂坐标系与摆放（像小学生拿卷尺一样照做即可）
+---
 
-### 1.1 宇树 Z1 基坐标系 `link00` 到底是怎么规定的？
+## 一、v6.0.0 相对 v5.0.3 的五大核心升级（基于 3 份实验室真机报告）
 
-以后终端里所有打印出来的 `[X, Y, Z]` 坐标，**全部统一以 `link00` 为基准**，规定如下：
+| 模块 | 实验室报告暴露的根因 | v6.0.0 根治方案与开关 |
+| :--- | :--- | :--- |
+| **1. 剪刀对称行程与状态持久化** | 开机盲转 `startup_release`；闭合 `9.0mm` vs 张开 `13.0mm` 每刀净漂移 `+4.0mm`；`ack_mode=="strict"` 判定失配 | `startup_release: false`（开机默认张开、不盲转）；闭合/张开统一 `13.0 mm` 零漂移；原子持久化 `~/.ws_robot_scissor_state.json`；新增 `mark_open` / `mark_closed` / `status` 指令 |
+| **2. 单果 3D 锚点锁与防跨果合并** | `/pepper/red_pixel_count` 统计全图红像素（`221518` 高达 `11568`）；遮挡合并会跨果链式蔓延 | 新增 `/pepper/lock_target_base` + `/harvest/flange_pose` 实时重投影单果锁；单果像素独立计数（锁定果全遮挡时发 `0` 绝不跳果）；禁止跨果链式合并 + `16cm × 9cm` 物理上限；解耦 `detector_backend: "color" \| "yolo"` |
+| **3. 19cm 扫掠物理走廊 (PTC) 与 $U_{\text{VC}}(v,p)$** | 仅看“红像素多”会选到 19 cm 剪刀伸入时撞枝叶的视角；缺失深度若按空闲算存在盲撞风险 | 新增纯 Python 核心库 `view_to_cut_corridor.py` 沿 `pre-cut -> cut` 评估 19 cm 剪刀+腕部扫掠包络，输出 `corridor_clear_ratio` / `corridor_min_clearance_m` / `corridor_unknown_ratio`（NaN/0 保守扣分），硬门控 + $U_{\text{VC}}(v,p)$ 联合打分 |
+| **4. 舍弃前探 `forward` + 扩角至 `±30°`** | `labelRun("forward")` 会前探至 `tip_X = 55.9cm` 撞进 `85cm` 树干的 `40cm` 树冠；旧 `min_radius=0.41m` 导致 `±22°` 边缘 IK 失败 | 默认 `use_forward_unfold: false`，直接温和 `JOINTCTRL` 五次多项式从折叠态抬升至 `overview=[0.20, 0.0, 0.260]`（RGB 光心 `+23.25cm`、离地 `66.9cm`，19cm 剪刀尖全程 `<= 39.0cm`）；修复折叠零位起点 J3 裕度误拒；扇形扩至 **7 点 `±30°` (`60°`)、`min_radius=0.34m`** |
+| **5. 重力基线残差力矩保护** | 真机 `z1_vel_20261227_221331.csv` 实测正常空载 `J2` 峰值 `17.52 N·m`，旧 `12.0 N·m` 绝对阈值进入阶段 3 必 100% 误报 | `enable_torque_residual_mode: true`：推进瞬间锁存重力基线，慢速 EMA 跟踪姿态重力变化，单关节残差 `>= 6.0 N·m` 或绝对红线 `>= 26.0 N·m` 立即触发 `/harvest/safety_retreat` |
 
-| 坐标元素 | 物理位置与正方向（站在机械臂正后方，面向辣椒树看） | 实测换算关系 | 
-| ----- | ----- | ----- | 
-| **原点 `(0, 0, 0)`** | **宇树 Z1 底座圆盘的正中心**，高度贴合在**履带车不锈钢顶板表面** | 实测离实验室地面 **`33.5 cm`** | 
-| **`+X` 轴（前）** | 沿机械臂**正前方水平指向辣椒树**的方向（往前越大，往后为负） | 树干摆在 `+X = 105 cm` | 
-| **`+Y` 轴（左）** | 面向辣椒树时，**左手边为正 `+Y`**，右手边为负 `-Y` | 辣椒树居中即 `Y ≈ 0 cm` | 
-| **`+Z` 轴（上）** | **竖直向上**指天花板 | **某点离地高度 = `33.5 cm + Z`** | 
+---
 
-> **举个例子**：终端打印法兰在 `[+26.0, 0.0, +24.5] cm`，意思就是：
->
-> 法兰盘中心位于 Z1 底座中心 **正前方 26.0 cm**、**左右居中 0 cm**、**高于不锈钢顶板 24.5 cm**（也就是离地面 `33.5 + 24.5 = 58.0 cm`）。
+## 二、实验室摆放基线与 `link00` 坐标系定义
 
-### 1.2 辣椒树怎么摆？（不垫凳子，直接放地面！）
+- **`link00` 原点**：宇树 Z1 底座中心（履带车不锈钢顶板表面，离地 **`33.5 cm`**）。
+- **`+X`**：机械臂正前方（朝向辣椒树）；**`+Y`**：正前方左侧；**`+Z`**：竖直向上（离地高度 = `33.5 cm + Z`）。
+- **履带车参考尺寸**：折叠末端距车顶 `17.0 cm`；底座相对车前沿后缩 `13.0 cm`；底座距车左边 `20.5 cm`。
+- **最新实测最佳摆放位置**：
+  1. 辣椒树直接放地面（无需垫凳子），树冠半径实测 **`40 cm`**。
+  2. **水平对准**：将辣椒树干中心正对 **D435i RGB 光学中心**（面对相机正面最右侧那颗镜头，相对底座中心 `+Y ≈ +2.4 cm`）。
+  3. **前后距离**：树干中心距 Z1 底座中心 **`+X = 85 cm`**（最外层枝叶约在 `+X = 45 cm`）。
+  4. **直达 `overview` 安全净空**：法兰 `[+20.0, 0.0, +26.0] cm` → D435i RGB 光心 `[+23.25, +2.40, +33.40] cm`（离地 `66.9 cm`）→ 19 cm 剪刀尖 `[+39.0, 0.0, +26.0] cm`（距最外叶保留 **`+6.0 cm`** 安全净空）。
 
-请拿卷尺按下面 3 步把辣椒树摆好（可在地面贴一条胶带做标记，以后每次直接对准放）：
+---
 
-1. **去掉凳子和花盆垫高物**：把辣椒树直接放在实验室地面上（此时红辣椒离地 **`50 ~ 80 cm`**）。
+## 三、首次部署与编译（Jetson AGX Orin）
 
-2. **量出黄金距离 `105 cm`（允许范围 `100 ~ 108 cm`）**：
-
-   * 卷尺 0 刻度对齐 **Z1 底座中心正下方地面**（或从不锈钢顶板中心垂直到地面的投影点）；
-
-   * 沿机械臂正前方 **`+X`** 方向拉直卷尺，把**辣椒树干中心**摆在 **`105 cm`** 处，左右尽量对准机械臂正前方（`Y ≈ 0`）。
-
-3. **肉眼安全复核（最重要！）**：
-
-   * 辣椒树半径约 `50 cm`，树干摆 `105 cm` 时，**最外层树叶尖**距离 Z1 底座中心约 **`55 cm`**；
-
-   * 机械臂到达 `overview` 全景观测位姿后，**19 cm 剪刀尖**位于 `+X = 45.0 cm`，距离最外层树叶还有 **`+10.0 cm`** 安全净空，距离最深处红辣椒（`+X ≈ 75 cm`）还有 **`+30.0 cm`**（大于你要求的 `25 cm`），**既不会插进树枝，又不会离树太远！**
-
-> **为什么不能摆太近或太远？**
->
-> * 树干 `< 95 cm`：展开过渡位姿 `forward`（剪刀尖到 `55.9 cm`）或扇形扫描时，剪刀容易蹭到最外层枝叶。
->
-> * 树干 `> 115 cm`：后期采摘最深处高位辣椒时，所需臂展超过宇树 Z1 最大安全臂展（`74 cm`），会报 IK 无解。
-
-### 1.3 两步安全展开位姿一览（程序每次动臂前也会在终端自动播报）
-
-| 步骤 | 动作名称 | 法兰 `link00` 坐标 (cm) | 离地高度 (cm) | 19cm 剪刀尖 `X` (cm) | 作用说明 | 
-| ----- | ----- | ----- | ----- | ----- | ----- | 
-| **步骤 1/2** | `labelRun("forward")` | `[+36.9, +0.1, +41.6]` | `75.1` | `+55.9` | 宇树官方安全过渡态，先脱离折叠零位奇异区 | 
-| **步骤 2/2** | `overview` 全景观测态 | `[+26.0, +0.0, +24.5]` | `58.0` | `+45.0` | 相机位于离地 `65.4 cm`（正对 `50~80 cm` 辣椒带正中），一次看全整棵树 | 
-| **止抖等待** | 强制静置 **`2.5 秒`** | 保持不动 | 保持不动 | 保持不动 | 彻底消除展开后的机械臂与相机晃动，再锁目标 3D 坐标 | 
-
-## 二、v5.0 相比上一版改了什么？（全局核对清单）
-
-1. **剪刀驱动升级至 `v4.4`（彻底根治剪切后二次张开丢 Modbus 应答 `RX=空`）**：
-
-   * 改为**串口常开长连接**，不再在每次动作后关闭重开 `/dev/ttyUSB0`（消除 CH340 DTR/RTS 电平毛刺）；
-
-   * 新增 **3 次自动退避重试 + 1 次受控重连自愈**，以及闭合剪切后 **`0.45s` 换向缓冲**，再也不会因为一帧偶发干扰就报错中断。
-
-2. **手眼外参切换为你实验室尺测值**：
-
-   * `hand_eye_calibration.yaml` 已更新为 `[+3.25 cm 前, +2.40 cm 左, +7.40 cm 上]`，与理想正前旋转矩阵配合，彻底消除旧标定偏差。
-
-3. **两步全景展开 + `2.5s` 止抖（`z1_controller_adapter.py` v5.0）**：
-
-   * 先 `forward` 再平滑下沉后撤到 `overview`（`[+26.0, 0.0, +24.5] cm`），动臂前终端自动打印完整 `link00` 坐标系说明与推荐树干距离，到位后强制静置 `2.5s`。
-
-4. **解决扇形扫描“从下往上仰视”问题（`fan_arc_planner.py` v5.0）**：
-
-   * 新增 `align_z_to_pepper: true`，扇形圆弧相机高度自动对齐目标辣椒真实高度（钳位在安全区间 `[22, 52] cm`，法兰不低于 `14.6 cm`，绝不蹭不锈钢顶板），实现水平正视扫描；
-
-   * 扇形安全半径调整为 `0.41 ~ 0.50 m`，适配 **19.0 cm 剪刀 TCP**，全弧段剪刀尖距目标辣椒净空 `>= 26 cm`。
-
-5. **果梗下剪锚点语义修正（`red_detector_node.py` + `harvest_fsm_node.py` v5.0）**：
-
-   * 视觉节点新增发布 **`/pepper/red_top_camera`（红辣椒最顶端 3D 坐标）**，并在 `rqt_image_view` 上画出橙青色 `Top` 十字标记；紫色 Stem-ROI 果梗框已改为直接**锚定到红辣椒顶端 `(u_top, v_top)`**（宽度按果肩宽自适应，彻底解决弯曲/斜长辣椒把紫色框拉偏的问题）；
-
-   * 主控阶段 3 回到去遮挡的最佳视角后会**自动重测一次 `/pepper/red_top_camera`**，再按 **`红辣椒最顶端 + 1.0 cm`**（2 cm 果梗中段）下剪，绝不会沿用远距遮挡态旧坐标或拿辣椒质心加 1 cm 把辣椒剪成两半。
-
-6. **新增“身临其境”黑匣子自动留存（`red_detector_node.py` + `harvest_fsm_node.py` + `pack_lab_report.sh` v5.0）**：
-
-   * 运行中自动每 **1 秒**保存相机调试帧到 `/tmp/ws_robot_snapshots/latest_debug.jpg`；回到最佳视角后会**先等停稳并确认新帧落盘**再写入 `best_view_debug.jpg`（彻底杜绝截到移动中旧图）；
-
-   * 每次扫描完自动保存最佳视角截图 `best_view_debug.jpg` 和完整数据报告 `last_scan_summary.json`（含 5 个扇形点角度、坐标、剪刀净空、红像素、果梗通透率）。
-
-## 三、部署、永久串口权限与编译（把 U 盘里的 `ws-robot-v5.0.2.zip` 拷到 Jetson 后做一次）
-
-### 3.1 永久免 `sudo` 串口权限配置（只需做一次，彻底根治粘贴命令要贴两遍的问题！）
-
-> **为什么以前要贴两遍？** 因为以前启动命令里带了 `sudo chmod 666 /dev/ttyUSB*`，一弹密码就把你后面粘贴的 `roslaunch` 吞成了密码。把 `mina` 永久加入 `dialout` 组后，以后所有启动命令**再也不需要 `sudo`**，一次粘贴直接生效！
-
-```
-sudo usermod -aG dialout $USER
-
-```
-
-> 执行完上面这一行并输完密码后，重启一次 Jetson（或注销重新登录）即永久生效。
-
-### 3.2 解压部署与编译
-
-打开 Jetson 终端，逐行复制执行：
-
-```
-# 1. 退出 Conda，确保使用系统 Python 3.8 + ROS 1 Noetic（非常关键！）
+```bash
+# 1. 解压覆盖后进入工作空间（务必先退出 Conda，使用系统 ROS 1 Python 3.8）
 conda deactivate 2>/dev/null || true
-
-# 2. 备份旧版（防止误操作），并解压 v5.0 覆盖到 ~/ws-robot
-cd ~
-[ -d ~/ws-robot ] && mv ~/ws-robot ~/ws-robot_backup_$(date +%m%d_%H%M)
-unzip -q ws-robot-v5.0.2.zip -d ~/
-chmod +x ~/ws-robot/src/pepper_harvest/scripts/*.py ~/ws-robot/tools/*.sh
-
-# 3. 清理并重新编译（使用系统 Python，绝不带 Conda）
 cd ~/ws-robot
+chmod +x src/pepper_harvest/scripts/*.py tools/*.sh
+
+# 2. 清理旧的编译缓存（防止旧版中继桩残留）并重新编译
 rm -rf build devel
 source /opt/ros/noetic/setup.bash
-catkin_make -DPYTHON_EXECUTABLE=/usr/bin/python3
+catkin_make
+source devel/setup.bash --extend
 
-# 4. 运行一键离线体检，确认全部绿色 [PASS]
-bash ~/ws-robot/tools/lab_doctor.sh
-
-
+# 3. 一次性串口免 sudo 权限配置（若之前已配置可跳过，首次配置需注销或重启生效）
+sudo usermod -aG dialout $USER
 ```
 
-## 四、第一步先单独测剪刀 `v4.4`（机械臂不上电，1 分钟测完）
+---
 
-确保 12V/24V 剪刀动力电源打开、USB-RS485 插稳，开两个终端：
+## 四、标准四终端运行步骤（每次进实验室照抄即可）
 
-**终端 A（启动剪刀驱动）：**
+> **每次开机自检原则**：确保剪刀物理上处于**张开态**；确保树干摆在 RGB 光心正前方 `+X = 85 cm`；手边随时准备好 Z1 急停开关。
 
-```
-conda deactivate 2>/dev/null || true
-source /opt/ros/noetic/setup.bash
-source ~/ws-robot/devel/setup.bash --extend
-rosrun pepper_harvest scissor_driver_node.py _mock_mode:=false
-
-
-```
-
-> **正常标志**：看到 `[scissor_driver_node] v4.4 就绪` 且剪刀自动张开完成。
-
-**终端 B（连续测试 3 次剪切，验证不再报 `RX=空`）：**
-
-```
-source /opt/ros/noetic/setup.bash
-source ~/ws-robot/devel/setup.bash --extend
-rosservice call /scissor/trigger_cut "command: 'cut'"
-rosservice call /scissor/trigger_cut "command: 'cut'"
-rosservice call /scissor/trigger_cut "command: 'cut'"
-
-
-```
-
-> **正常标志**：3 次全部返回 `success: True` 和 `message: "OK: cut"`！测试完成后在终端 A 按 `Ctrl+C` 关闭即可。
-
-## 五、真机完整扇形扫描流程（5 个终端，按顺序开！）
-
-> ⚠️ **安全第一**：
->
-> 1. 确认辣椒树干已摆在底座正前方 **`+X = 105 cm`**（无凳子放地上），周围无人手和杂物；
->
-> 2. 当前默认 `scan_only_mode: true`（**只展开 + 扇形扫描停在最佳视角，不往前捅也不剪**）；
->
-> 3. 全程手放在急停开关旁！
-
-### 终端 1：启动宇树底层控制器 `./z1_ctrl`
-
-```
+### 终端 1：启动宇树 Z1 底层控制器 (`./z1_ctrl`)
+```bash
 cd ~/mina/z1_controller/build
 ./z1_ctrl
-
-
 ```
 
-> **确认点**：终端不再报严重错误，等待 SDK 连接即可（出现 `wait time out` 是正常的，等终端 3 启动就会自动连上）。
-
-### 终端 2：启动 D435i 深度相机
-
-```
+### 终端 2：启动 D435i 对齐深度相机驱动
+```bash
 conda deactivate 2>/dev/null || true
-source ~/mina/yolo/devel/setup.bash
+source /opt/ros/noetic/setup.bash
 roslaunch realsense2_camera rs_camera.launch align_depth:=true
 ```
 
-> **确认点**：看到 `RealSense Node Is Up!`。
-
-### 终端 3：启动主控系统（视觉 + 剪刀 + 速度保护 + 状态机）
-
-```
+### 终端 3：启动 `ws-robot v6.0.0` 全链路（先跑只读或 `scan_only_mode: true`）
+```bash
 conda deactivate 2>/dev/null || true
-# 先清理可能残留的旧进程，防止抢占 UDP 端口
-pkill -f harvest_fsm_node.py 2>/dev/null || true
-source ~/mina/yolo/devel/setup.bash
+source /opt/ros/noetic/setup.bash
 source ~/ws-robot/devel/setup.bash --extend
+
+# 建议先跑一次只读体检（机械臂绝对不会动），确认直达与 ±30° 7 点全路径 IK
+rosrun pepper_harvest check_fan_arc_ik.py --pepper-base 0.65 0.024 0.315
+
+# 启动主系统（默认 scan_only_mode=true，只做直达展开 + ±30° View-to-Cut 扫描并停在最佳视角）
 roslaunch pepper_harvest bringup_minimal.launch mock_mode:=false
 ```
 
-> **确认点（必须看到这 3 行才继续）**：
->
-> 1. `已成功加载 4x4 手眼标定矩阵 T_flange_camera`
->
-> 2. `v5.0 z1_sdk 后端已就绪 (traj_mode=jointctrl, ...)`
->
-> 3. `v5.0 主控状态机就绪 (scan_only=True, mock=False, traj=jointctrl, tcp=0.19m, align_z=True)`
-
-### 终端 4：打开视觉监控窗口（全程开着看！）
-
-```
+### 终端 4：打开视觉监控、一键启动探索 & 剪刀单测命令
+```bash
 conda deactivate 2>/dev/null || true
-source ~/mina/yolo/devel/setup.bash
-rqt_image_view /pepper/debug_image
-```
-
-> **确认点**：能看到绿色轮廓圈住红辣椒、橙青色 `Top` 十字标在红辣椒最顶端、左上角出现绿色 `3D(stable): (...)m`。
-
-### 终端 5：发启动指令，开始两步展开 + 止抖 + 5 点正视扇形扫描！
-
-```
-source ~/mina/yolo/devel/setup.bash
+source /opt/ros/noetic/setup.bash
 source ~/ws-robot/devel/setup.bash --extend
+
+# 4.1 实时查看单果锁定、Top 果梗点与 PTC 走廊指标叠加画面（在弹出窗口选 /pepper/debug_image）
+rqt_image_view /pepper/debug_image &
+
+# 4.2 确认画面出现绿色 3D(stable) 后，触发一轮 View-to-Cut 主动视角探索
 rostopic pub -1 /harvest/start std_msgs/Bool "data: true"
 ```
 
-> **你会看到机械臂按以下节奏优雅运行**：
->
-> 1. 终端 3 先打印 `link00` 坐标系说明和目标坐标；
->
-> 2. 机械臂先抬到 `forward`，再平滑下沉后撤到 `overview` 全景观测位姿；
->
-> 3. **原地静置 `2.5 秒` 彻底止抖**；
->
-> 4. 锁定辣椒 3D 坐标后，先打印 5 个扇形点的离线预检表（含 19cm 剪刀尖净空）；
->
-> 5. 机械臂以正视辣椒的高度依次平滑扫过 5 个扇形点，最后自动回到**红像素最多的最佳视角**并停稳！
+#### 剪刀驱动单独调试与 1 秒软件校准指令
+```bash
+# 单独启动剪刀驱动（v6.0.0 开机默认不盲转电机！）
+rosrun pepper_harvest scissor_driver_node.py _mock_mode:=false
 
-## 六、🔴 每次实验结束必做！一键打包黑匣子拷进 U 盘带回来
+# 查询当前持久化开合态与时间戳
+rosservice call /scissor/trigger_cut "command: 'status'"
 
-> **千万不要忘记这一步！！**
->
-> 跑完实验后（**无论成功还是报错**），不要先关电脑，立刻在任意终端执行下面这一行命令：
+# 执行一次完整对称剪切（13.0mm 闭合 -> 0.45s 缓冲 -> 13.0mm 反向张开）
+rosservice call /scissor/trigger_cut "command: 'cut'"
 
+# 若人工手动拧动过丝杆，用以下指令 1 秒校准状态文件（绝不转动电机）
+rosservice call /scissor/trigger_cut "command: 'mark_open'"
+rosservice call /scissor/trigger_cut "command: 'mark_closed'"
 ```
+
+---
+
+## 五、论文消融实验一键开关（`robot_params.yaml` & `vision_params.yaml`）
+
+| 消融对比组 | 关键配置项 | 作用说明 |
+| :--- | :--- | :--- |
+| **Baseline (纯可见像素)** | `view_to_cut/enable_view_to_cut_scoring: false` | 退回仅按单果红像素选视角，与完整 View-to-Cut 对比 |
+| **w/o 3D 单果锁** | `view_to_cut/enable_3d_target_lock: false` & `vision/enable_3d_target_lock: false` | 验证多果场景下 3D 重投影单果锁对防跳果的贡献 |
+| **Full View-to-Cut** | `enable_view_to_cut_scoring: true`, `enable_3d_target_lock: true` | 启用 19 cm 扫掠走廊硬门控 + $U_{\text{VC}}(v,p)$ 联合打分 |
+| **YOLO 后端切换** | `vision/detector_backend: "yolo"`, `yolo_model_path: "/path/to/best.pt"` | 零修改主状态机即可接入自训练 YOLO 模型 |
+| **旧绝对力矩 vs 残差力矩** | `velocity_monitor/enable_torque_residual_mode: true \| false` | 对比 `12.0 N·m` 绝对阈值误报率 vs `6.0 N·m` 残差保护 |
+| **展开模式回退** | `robot/use_forward_unfold: false \| true` | 默认 `false` 直达 `overview`；若某次折叠态直达预检报错可 1 秒切回 `true` |
+| **开启阶段 3 真剪** | `robot/scan_only_mode: false` | 仅在 `scan_only_mode: true` 跑通且标定误差复核达标后开启 |
+
+---
+
+## 六、下次进实验室必测的 8 项物理参数清单（一次性补齐）
+
+| # | 待测物理参数 | 测量方法 | 用途 |
+| :-: | :--- | :--- | :--- |
+| 1 | **剪刀最宽外轮廓宽×高（含丝杆/步进电机外壳）** | 游标卡尺量刀片段宽与步进电机/3D打印支架最大包络直径 | 校准 `corridor_radius_m` (当前 `0.025m`) 与 `wrist_radius_m` (`0.045m`) |
+| 2 | **剪刀张开态刃口最大开口宽度 (mm)** | 尺子量张开状态下两刀尖开口间距 | 确定阶段 3 剪切允许的横向手眼/视觉定位最大容差 |
+| 3 | **剪刀闭合态刀口剪切中心距法兰端面精确距离 (mm)** | 法兰端面到刀口咬合中点（核实是否精确 `190 mm`，及相对法兰 `Y/Z` 偏置） | 精校 `tcp_offset_m: [0.19, dy, dz]` |
+| 4 | **D435i 支架倾角与 4×4 棋盘格手眼标定矩阵** | 使用 `DFOPTIX CC300-20-15` (11×8 内角点, 20mm 方格) 采 15~20 组位姿求解 | 替换尺量初值 `[+3.25, +2.40, +7.40] cm`，将 3D 重投影与入刀误差压至 `< 5 mm` |
+| 5 | **剪刀执行器总重量 + 相机支架重量 (g)** | 电子秤称重（连同 3D 打印件与步进电机） | 复核 Z1 末端负载裕度与 `J2/J3` 静态重力基线 |
+| 6 | **履带车右边缘/后边缘距底座距离 + 车顶高度差** | 卷尺补测（已有前 `13.0cm`、左 `20.5cm`、折叠末端距车顶 `17.0cm`） | 完善低位辣椒防碰车顶/车边碰撞盒 |
+| 7 | **单株辣椒树典型挂果高度带与最深/最浅果实距树干半径** | 卷尺量低/中/高 3 个果实的离地高与距树干水平距离 | 核验阶段 3 最深果实可达性与论文实验数据集标注 |
+| 8 | **剪刀 `13.0mm` 单程实际耗时 (s) 与连续 5 次 `cut` 零漂移复测** | 秒表测单次闭合/张开耗时，游标卡尺测 5 次 `cut` 后开口变化 | 精调 `wait_timeout_s`（当前 `4.0s`）以缩短单果采摘周期 |
+
+---
+
+## 七、收工黑匣子一键打包与一分钟排障速查
+
+### 收工打包带回（每次实验结束必跑）
+```bash
 bash ~/ws-robot/tools/pack_lab_report.sh
-
-
+# 生成 ~/lab_report_YYYYMMDD_HHMMSS.zip（含 ROS 日志、last_scan_summary.json、best_view_debug.jpg、z1_vel_*.csv）
 ```
 
-执行完后，终端最后一行会提示生成了一个压缩包，路径在主目录：
-
-* **`/home/mina/lab_report_日期时间.zip`**（例如 `/home/mina/lab_report_20261227_153012.zip`）
-
-**请直接把这个 `lab_report_日期时间.zip` 拷进 U 盘带回来发给我！**
-
-里面会自动打包好：
-
-* `snapshots/best_view_debug.jpg` & `latest_debug.jpg`（我在屏幕前就能直接看到 D435i 实际拍到的辣椒画面和红框/Top 标记！）
-
-* `snapshots/last_scan_summary.json`（5 个扇形点每个点的真实坐标、剪刀净空、红像素数、果梗通透率！）
-
-* `ros_logs/`（终端 3 的完整运行日志）
-
-* `velocity_csv/`（机械臂关节角速度数据）
-
-* `01_lab_doctor.txt` & `config/*.yaml`（环境体检和实际加载的配置）
-
-## 七、常见红字排错速查表
-
-| 现象 / 报错 | 原因 | 一行解决方法 | 
-| ----- | ----- | ----- | 
-| 终端 3 报 `INVALID` 或 `UDP timeout` | 终端 1 `./z1_ctrl` 没开，或上次残留进程占了 UDP 口 | 执行 `pkill -f harvest_fsm_node.py`，确认终端 1 正在运行，再重启终端 3 | 
-| 剪刀提示 `ERR_MODBUS_NO_ACK` | 12V/24V 电源没开，或 RS485 A/B 线松动 | 检查动力电源电压与 A/B 端子；若确认是静默写板子，启动加 `_ack_mode:=silent` | 
-| 提示 `3.5s 内未检测到近景稳定红色像素` | 辣椒太远超出 `0.75m` 深度范围，或被树叶挡死 | 确认树干摆在 `+X = 105 cm` 左右，看终端 4 画面是否出现绿色 `3D(stable)` | 
-| 提示 `辣椒距底座过远 (r_xy > 1.05m)` | 辣椒树摆太远了 | 把树干往 Z1 底座方向挪近到 `105 cm` | 
-| 想开启真机剪切（阶段 3） | 默认处于只扫不剪安全模式 | 先确保手眼标定与扇形稳定，并结合真机 `velocity_csv` 调好 `z1_velocity_monitor.py` 掉速阈值，再把 `scan_only_mode` 改为 `false` | 
+### 一分钟现场排障速查
+1. **直达 `overview` 预检失败**：先确认终端 1 `./z1_ctrl` 未报红；若因起始角异常导致直达预检拒绝，在 `robot_params.yaml` 中将 `use_forward_unfold` 改为 `true` 即可立即回退两步展开。
+2. **剪刀状态与物理不符**（如手动拧过丝杆）：运行 `rosservice call /scissor/trigger_cut "command: 'mark_open'"`（或 `'mark_closed'`），零电机转动 1 秒同步状态文件。
+3. **3D 锁定模式下画面显示 `LOCKED TARGET OCCLUDED (0 px)`**：这是正常保护行为，说明当前侧视角该目标辣椒被完全遮挡，系统故意发 `0` 而不跳去旁边辣椒。
+4. **查看 `last_scan_summary.json` 发现 `feasible: false`**：说明该角度 19 cm 走廊被前景枝叶或大面积缺失深度阻挡；可适当增大树干与枝叶间隙或在 `robot_params.yaml` 中核对 `min_corridor_clear_ratio`。
+5. **UDP 报红 / `INVALID`**：先 `pkill -f harvest_fsm_node`，确认终端 1 `./z1_ctrl` 正常运行后再启动终端 3。

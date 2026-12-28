@@ -1,15 +1,16 @@
 # ==============================================================================
-# 宇树 Z1 机械臂、剪刀 RS485/TCP、全景展开观测、扇形正视探索与安全回退配置 (v5.0)
+# 宇树 Z1 机械臂、剪刀 RS485/TCP、直达全景展开、View-to-Cut 扇形探索与残差力矩保护配置 (v6.0.0)
 # ==============================================================================
 # 【宇树 Z1 基坐标系 link00 明确定义】
 #   - 原点 (0, 0, 0)：宇树 Z1 底座中心（位于履带车不锈钢顶板表面，实测离地 33.5 cm）
 #   - +X 轴：沿机械臂正前方（指向辣椒树方向）
 #   - +Y 轴：面对机械臂正前方时的左侧
 #   - +Z 轴：竖直向上（某点离地高度 = 33.5 cm + Z）
+#   - 履带车参考尺寸：折叠末端距车顶 17.0 cm；底座相对车前沿后缩 13.0 cm；底座距车左边 20.5 cm
 # ==============================================================================
 
 robot:
-  # 宇树 Z1 控制后端（已按你的实验室环境设为 z1_sdk）
+  # 宇树 Z1 控制后端（实验室真实链路：独立 ./z1_ctrl + z1_sdk）
   control_backend: "z1_sdk"
   z1_sdk_lib_path: "/home/mina/mina/z1_sdk/lib"
 
@@ -18,23 +19,26 @@ robot:
   # - "movej"     (备用): 使用 SDK 原生 homoToPosture(T) + 非阻塞 MoveJ + 超时保护
   z1_traj_mode: "jointctrl"
 
-  # 【当前阶段开关】true = 只跑完全景展开 + 扇形圆弧探索并停留在最佳视角（不执行剪切）
-  # 等扇形视角调节与手眼标定完全稳定后，改为 false 即可衔接后续 19cm 剪刀果梗剪切流程
+  # 【当前阶段开关】true = 只跑完展开 + 扇形 View-to-Cut 探索并停留在最佳视角（不执行剪切）
+  # 等扇形探索、手眼标定与残差力矩保护验证稳定后，改为 false 即可衔接阶段 3 剪切流程
   scan_only_mode: true
 
-  # 两步安全展开：先 labelRun("forward") 脱离折叠奇异区，再平滑下沉后撤到 overview 全景观测位姿
+  # v6.0.0 展开策略：默认舍弃会前探撞叶的 labelRun("forward")，直接以 JOINTCTRL 五次多项式平滑抬升到 overview
   unfold_before_scan: true
+  use_forward_unfold: false
   unfold_label: "forward"
+  unfold_max_speed: 0.35       # 直接从折叠态抬升到 overview 的温和关节速度上限 (rad/s)
   use_overview_pose: true
   # overview 位姿下法兰在 link00 中的坐标 [X前, Y左, Z上] (米)：
-  #   法兰 [+26.0, 0.0, +24.5] cm (离地 58.0 cm)
-  #   D435i 相机 [+29.3, +2.4, +31.9] cm (离地 65.4 cm，正对 50~80cm 辣椒带中线)
-  #   19cm 剪刀尖 [+45.0, 0.0, +24.5] cm (树干摆 105cm 时距最外层枝叶保留 +10.0cm 净空)
-  overview_pose_flange_m: [0.26, 0.0, 0.245]
+  #   法兰 [+20.0, 0.0, +26.0] cm (离地 59.5 cm)
+  #   D435i RGB 光心 [+23.25, +2.40, +33.40] cm (离地 66.9 cm，精准对齐实验室实测 67 cm / +23 cm 最佳观测位)
+  #   19cm 剪刀尖 [+39.0, 0.0, +26.0] cm (树干摆 85 cm、树冠 40 cm、最外叶 45 cm 时保留 +6.0 cm 净空)
+  overview_pose_flange_m: [0.20, 0.0, 0.260]
   # 到达 overview 观测位姿后的强制止抖静置时间 (秒)，彻底消除刚展开时的相机晃动
   unfold_settle_s: 2.5
-  # 推荐辣椒树干中心相对 Z1 底座中心 (+X 前方) 的摆放距离 (米)
-  recommended_trunk_dist_m: 1.05
+  # 实验室验证最佳摆放距离：树干中心正对 D435i RGB 光学中心 (+Y≈+2.4cm)，距 Z1 底座 +X=85 cm
+  recommended_trunk_dist_m: 0.85
+  canopy_radius_m: 0.40
 
   # 止抖后等待相机 3D(stable) 锁定的最长等待时间 (秒)，采满 10 帧会提前结束
   target_lock_timeout_s: 3.5
@@ -42,14 +46,13 @@ robot:
   # 运动速度、路径全检与安全超时
   movej_speed: 0.45            # 扇形视点切换最大关节角速度 (rad/s)，兼顾稳与快
   movel_approach_speed: 0.08   # 后续靠近果梗短距离直线推进速度 (m/s)
-  approach_step_m: 0.01        # 直线推进微步长 (米)
   move_timeout_s: 12.0         # 单次运动最大允许时长 (秒)
   min_traj_duration_s: 1.0     # 五次多项式 S 曲线单段最小时长 (秒)，保证启停零抖动
   max_joint_jump_rad: 1.8      # IK 预检允许的最大单关节跳变 (rad)，防止大幅翻腕撞株
   joint_limit_margin_rad: 0.05 # 关节限位安全裕度 (rad)，避免贴边卡限位
   path_check_samples: 20       # 运动前沿关节路径抽检的中间点数（逐点校验限位与奇异点）
 
-  # 辣椒基坐标系水平距离上限 (米)：树干摆 105cm 时最深处辣椒约 75~85cm，留余量 1.05m
+  # 辣椒基坐标系水平距离上限 (米)：树干摆 85cm 时辣椒大多在 55~85cm，留余量 1.05m
   max_pepper_reach_m: 1.05
 
   # MoveIt 后端参数（若以后切换到 control_backend: "moveit" 时生效）
@@ -60,6 +63,7 @@ robot:
   base_frame: "link00"
   flange_frame: "link06"
   joint_states_topic: "/joint_states"
+  flange_pose_topic: "/harvest/flange_pose"
 
   # 剪刀 TCP 相对末端法兰 (link06) 的偏置 [x, y, z] (单位: 米，实测 19.0 cm)
   tcp_offset_m: [0.19, 0.0, 0.0]
@@ -71,7 +75,7 @@ robot:
   pre_cut_backoff_m: 0.06
 
   # 安全初始位姿 [x, y, z, roll, pitch, yaw]
-  home_pose: [0.26, 0.0, 0.245, 0.0, 0.0, 0.0]
+  home_pose: [0.20, 0.0, 0.260, 0.0, 0.0, 0.0]
   max_cut_attempts: 2
 
 scissor:
@@ -81,38 +85,73 @@ scissor:
   slave_id: 1
   baudrate: 9600
   speed_rpm: 140
-  grip_distance_mm: 9.0
+  # v6.0.0 对称行程修正：闭合与张开统一为 13.0 mm（约 7 圈丝杆），消除旧版 9mm vs 13mm 每刀 +4mm 累计漂移
+  grip_distance_mm: 13.0
   release_distance_mm: 13.0
   wait_timeout_s: 4.0
-  # v4.4 工业级 RS485 防掉包参数：常开长连接 + 退避重试 + 剪切->张开换向缓冲
+  # 工业级 RS485 防掉包参数：常开长连接 + 退避重试 + 剪切->张开换向缓冲
   max_retries: 3
   retry_backoff_s: 0.20
   cut_reopen_delay_s: 0.45
   ack_mode: "auto"             # 可选: auto (默认) / strict / silent
-  startup_release: true
+  # v6.0.0 开机默认剪刀已处于张开态，不盲转电机；通过持久化状态文件记忆开合态
+  startup_release: false
   auto_release_after_cut: true
+  state_file: "~/.ws_robot_scissor_state.json"
+  default_initial_state: "open"
 
 fan_arc:
-  # 扇形圆弧采样点数量（均匀分布）
-  num_points: 5
-  # 扇形总张角 (度)，44.0 表示左右各 22 度（兼顾视角差异与侧枝安全净空）
-  angle_span_deg: 44.0
-  # 无碰扇形观测半径（自动沿用当前相机到辣椒水平距离，并钳位在以下安全区间）：
-  #   19cm 剪刀比相机靠前 15.75cm + 最深辣椒距最外叶 20cm + 5cm 容错 = 40.75cm -> 设为 0.41~0.50m
-  min_radius_m: 0.41
-  max_radius_m: 0.50
-  # 扇形扫描高度自动对齐目标辣椒高度（正视辣椒，彻底解决旧版从下方仰视的问题！）
+  # v6.0.0 配合 85cm 树干与 0.34m 内缩半径，将扫描张角扩展到 ±30° (60° 总张角，7 个均匀视点)
+  num_points: 7
+  angle_span_deg: 60.0
+  # 无碰扇形观测半径 (m)：min_radius=0.34m 时 19cm 剪刀尖距辣椒仍保持 ~18.3cm 净空，且 Z1 内缩 IK 畅通
+  min_radius_m: 0.34
+  max_radius_m: 0.48
+  # 扇形扫描高度自动对齐目标辣椒高度（正视辣椒）
   align_z_to_pepper: true
   # 相机光心高度安全区间 (link00)：min_z=0.22m 保证法兰 >= 14.6cm 绝不蹭履带车不锈钢顶板
   min_z_m: 0.22
   max_z_m: 0.52
-  # 每个扇形点到位后等待画面稳定并统计红色像素的时间 (秒)
+  # 每个扇形点到位后等待画面稳定并统计单果像素与走廊通透率的时间 (秒)
   settle_time_s: 0.6
+
+view_to_cut:
+  # View-to-Cut 视-物耦合打分总开关（false 时退回纯红像素选点，便于论文一键消融实验）
+  enable_view_to_cut_scoring: true
+  # 3D 锚点单果锁定开关（锁定首帧目标辣椒，禁止扫描中漂移到其他辣椒）
+  enable_3d_target_lock: true
+  # 19cm 剪刀扫掠物理走廊 (PTC) 几何参数
+  corridor_radius_m: 0.025       # 刀片段等效包络半径 (2.5 cm)
+  wrist_radius_m: 0.045          # 步进电机/腕部等效包络半径 (4.5 cm)
+  corridor_depth_margin_m: 0.015 # 前景障碍判定安全裕度 (1.5 cm)
+  # 硬可行性门控阈值
+  min_corridor_clear_ratio: 0.55
+  max_corridor_unknown_ratio: 0.45
+  min_corridor_clearance_m: 0.015
+  min_visibility_pixels: 80
+  # 视-物耦合效用函数 U_VC(v, p) 权重（论文消融可直接改以下权重）
+  weight_visibility: 0.35
+  weight_stem_clear: 0.20
+  weight_corridor_clear: 0.30
+  weight_clearance: 0.15
+  weight_unknown_penalty: 0.25
+  weight_motion_cost: 0.05
+  # 粗到精残差优化后端预留 ("none" | "bo" | "cma_es" | "rl")
+  fine_opt_backend: "none"
+  # 阶段 3 闭环预留开关（推进入刀中途视觉复检 + 剪后消失验证）
+  enable_look_while_inserting: true
+  enable_post_cut_verify: true
 
 velocity_monitor:
   min_dq_norm_rad_s: 0.04
   drop_ratio_threshold: 0.45
   debounce_frames: 5
-  max_joint_torque_nm: 12.0
+  startup_grace_s: 0.45        # 起步加速宽限期 (秒)，期间仅保留力矩保护，不误判掉速
+  # v6.0.0 重力基线残差力矩保护（实测真机正常重力峰值 J2=13.5~17.5 N·m，旧 12 N·m 绝对阈值会 100% 误报！）
+  enable_torque_residual_mode: true
+  max_torque_residual_nm: 6.0    # 相对重力基线的异常突增残差阈值 (N·m)
+  torque_baseline_alpha: 0.02    # 正常慢速推进时基线缓慢跟踪系数
+  hard_max_joint_torque_nm: 26.0 # 绝对硬件兜底红线 (N·m，低于 Z1 30 N·m 极限)
+  max_joint_torque_nm: 12.0      # 仅在 enable_torque_residual_mode=false 时使用的旧绝对阈值
   record_csv: true
   csv_output_dir: "/tmp/z1_velocity_logs"

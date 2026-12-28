@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ws-robot 离线现场开机体检医生 (v5.0.2)
+# ws-robot 离线现场开机体检医生 (v5.0.3)
 # 用法: bash ~/ws-robot/tools/lab_doctor.sh
 # 功能: 无需联网，3 秒自动检查 7 项实验室高频踩坑点并直接给出修复命令
 # ==============================================================================
@@ -24,7 +24,7 @@ ok()   { PASS_CNT=$((PASS_CNT + 1)); echo -e "${C_GREEN}[PASS]${C_RESET} $1"; }
 warn() { WARN_CNT=$((WARN_CNT + 1)); echo -e "${C_YELLOW}[WARN]${C_RESET} $1"; }
 fail() { FAIL_CNT=$((FAIL_CNT + 1)); echo -e "${C_RED}[FAIL]${C_RESET} $1"; }
 
-echo -e "${C_CYAN}================ ws-robot 离线现场体检医生 (v5.0.2) ================${C_RESET}"
+echo -e "${C_CYAN}================ ws-robot 离线现场体检医生 (v5.0.3) ================${C_RESET}"
 echo "工作空间: ${WS_DIR}"
 echo "体检时间: $(date '+%Y-%m-%d %H:%M:%S')"
 echo ""

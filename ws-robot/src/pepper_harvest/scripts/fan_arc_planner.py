@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-扇形圆弧主动视角规划器 & 19cm 剪刀 TCP 偏置解算模块 (v5.0: 自动正视目标高度 + 19cm 剪刀无碰净空)
+扇形圆弧主动视角规划器 & 19cm 剪刀 TCP 偏置解算模块 (v6.0.0: ±30° 宽视角扇形 + 0.34m 内缩可达 + 正视高度)
 
-v5.0 核心升级：
-1. 新增 align_z_to_pepper=True：扇形圆弧相机高度自动对齐目标辣椒高度 pepper_center[2]
-   （安全钳位在 [min_z, max_z]），彻底解决旧版从下往上仰视辣椒的问题！
-2. 保留完整手眼平移反推 p_flange = p_cam - R_base_flange @ t_flange_cam，
-   适配新实测 D435i 手眼偏置 [+3.25, +2.40, +7.40] cm 与 19cm 剪刀 TCP。
+v6.0.0 核心升级：
+1. 适配 85 cm 树干与 40 cm 树冠实测基线，默认扇形参数升级为 num_points=7、angle_span_deg=60.0 (±30°)、
+   min_radius=0.34m、max_radius=0.48m，在保留 18+ cm 剪刀尖净空的同时大幅扩大去遮挡视角覆盖范围；
+2. 完整保留 align_z_to_pepper=True 与手眼平移反推 p_flange = p_cam - R_base_flange @ t_flange_cam。
 """
 
 import math
@@ -91,11 +90,11 @@ def build_camera_look_at_flange_rotation(
 def generate_fan_arc_viewpoints(
     pepper_center: np.ndarray,
     current_ee_pos: np.ndarray,
-    num_points: int = 5,
-    angle_span_deg: float = 44.0,
+    num_points: int = 7,
+    angle_span_deg: float = 60.0,
     radius_override: float = None,
-    min_radius: float = 0.41,
-    max_radius: float = 0.50,
+    min_radius: float = 0.34,
+    max_radius: float = 0.48,
     min_z: float = 0.22,
     max_z: float = 0.52,
     R_flange_cam: Optional[np.ndarray] = None,
@@ -108,7 +107,7 @@ def generate_fan_arc_viewpoints(
     - align_z_to_pepper=True 时，圆弧相机高度自动对齐目标辣椒高度 pepper_center[2]（正视辣椒）；
     - 当提供 t_flange_cam 时，圆弧直接定义在【相机真实光心】上，再通过
           p_flange = p_cam - R_base_flange @ t_flange_cam
-      精确反推法兰位姿，确保辣椒居中且剪刀尖全程保持在最外层枝叶安全净空外。
+      精确反推法兰位姿，确保辣椒居中且剪刀尖全程保持在安全净空外。
     """
     p_red = np.asarray(pepper_center, dtype=np.float64)
     p_ref = (
@@ -198,25 +197,24 @@ def compute_flange_poses_for_stem(
 
 
 if __name__ == "__main__":
-    # 使用新实测手眼偏置 [+3.25, +2.40, +7.40]cm + overview 位姿 + 地面辣椒做全高度单元测试
     R_fc_real = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
     t_fc_real = np.array([0.0325, 0.0240, 0.0740])
-    ee_overview = np.array([0.260, 0.000, 0.245])
+    ee_overview = np.array([0.200, 0.000, 0.260])
     cam_overview = ee_overview + t_fc_real
 
     for label, pepper in [
-        ("低位辣椒 (离地55cm, Z=0.215m)", np.array([0.750, 0.050, 0.215])),
-        ("中位辣椒 (离地65cm, Z=0.315m)", np.array([0.750, 0.050, 0.315])),
-        ("高位辣椒 (离地78cm, Z=0.445m)", np.array([0.750, 0.050, 0.445])),
+        ("低位辣椒 (离地55cm, Z=0.215m)", np.array([0.650, 0.024, 0.215])),
+        ("中位辣椒 (离地65cm, Z=0.315m)", np.array([0.650, 0.024, 0.315])),
+        ("高位辣椒 (离地78cm, Z=0.445m)", np.array([0.650, 0.024, 0.445])),
     ]:
         vps = generate_fan_arc_viewpoints(
             pepper_center=pepper,
             current_ee_pos=ee_overview,
             current_cam_pos=cam_overview,
-            num_points=5,
-            angle_span_deg=44.0,
-            min_radius=0.41,
-            max_radius=0.50,
+            num_points=7,
+            angle_span_deg=60.0,
+            min_radius=0.34,
+            max_radius=0.48,
             min_z=0.22,
             max_z=0.52,
             R_flange_cam=R_fc_real,
@@ -228,8 +226,8 @@ if __name__ == "__main__":
             for vp in vps
         )
         min_flange_z = min(float(vp["position"][2]) for vp in vps)
-        cam_z = vps[2]["cam_position"][2]
+        cam_z = vps[len(vps) // 2]["cam_position"][2]
         print(
             f"[{label}] 相机正视高度={cam_z*100:.1f}cm, 最低法兰Z={min_flange_z*100:.1f}cm (>14cm), "
-            f"19cm剪刀尖距辣椒最小净空={min_tip_clear*100:.1f}cm (>=25cm)"
+            f"19cm剪刀尖距辣椒最小净空={min_tip_clear*100:.1f}cm"
         )
